@@ -12,6 +12,7 @@ import {
   mergeCapturedTargetCount,
   resolveInitCaptureCheckpoint,
   shouldRecoverUnreported00013,
+  shouldTreatAsCaptureInterrupted,
   shouldReplacePageDecodeSession,
   resolvePageDecodeAttestationState,
   transitionPageDecodeSession,
@@ -257,6 +258,47 @@ describe('pageDecode authoritative attestation state', () => {
       }),
       false,
       'same requestid in non-capturing phase rejects duplicate init'
+    );
+  });
+
+  it('treats a complete checkpoint as captureInterrupted even after init restores the template', () => {
+    const complete = {
+      requestid: 'request-a',
+      observed: true,
+      matchedTargetCount: 2,
+      targetCount: 2,
+    };
+    assert.equal(
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013: false,
+        requestid: 'request-a',
+        checkpoint: complete,
+      }),
+      true
+    );
+    assert.equal(
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013: false,
+        requestid: 'request-a',
+        checkpoint: { ...complete, matchedTargetCount: 1 },
+      }),
+      false
+    );
+    assert.equal(
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013: false,
+        requestid: 'request-b',
+        checkpoint: complete,
+      }),
+      false
+    );
+    assert.equal(
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013: true,
+        requestid: 'request-a',
+        checkpoint: complete,
+      }),
+      false
     );
   });
 

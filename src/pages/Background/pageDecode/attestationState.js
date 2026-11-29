@@ -31,6 +31,16 @@ export const hasCompleteCaptureCheckpoint = (checkpoint, requestid) =>
       checkpoint.matchedTargetCount >= checkpoint.targetCount
   );
 
+export const shouldTreatAsCaptureInterrupted = ({
+  recoverUnreported00013,
+  requestid,
+  checkpoint,
+}) =>
+  Boolean(
+    !recoverUnreported00013 &&
+      hasCompleteCaptureCheckpoint(checkpoint, requestid)
+  );
+
 export const resolveInitCaptureCheckpoint = (
   existingCheckpoint,
   requestid,

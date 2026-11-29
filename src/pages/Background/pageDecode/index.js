@@ -94,7 +94,6 @@ import {
   createSingleFlight,
   algorithmResultAlreadyReported,
   checkpointWriteBelongsToSession,
-  hasCompleteCaptureCheckpoint,
   isDuplicatePageDecodeInit,
   mergeCapturedTargetCount,
   pageDecodeSessionBelongsToRequest,
@@ -102,6 +101,7 @@ import {
   resolvePageDecodeAttestationState,
   shouldRecoverUnreported00013,
   shouldReplacePageDecodeSession,
+  shouldTreatAsCaptureInterrupted,
   transitionPageDecodeSession,
 } from './attestationState.js';
 import {
@@ -1065,15 +1065,15 @@ const handle00013 = async (requestid, expectedCaptureRevision) => {
       return { accepted: false, ...authoritativeState };
     }
   }
-  if (
-    !recoverUnreported00013 &&
-    !activeTemplate?.requestid &&
-    requestid
-  ) {
+  if (!recoverUnreported00013 && requestid) {
     const { [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: captureCheckpoint } =
       await chrome.storage.local.get([PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]);
     if (
-      hasCompleteCaptureCheckpoint(captureCheckpoint, requestid)
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013,
+        requestid,
+        checkpoint: captureCheckpoint,
+      })
     ) {
       return {
         accepted: false,
