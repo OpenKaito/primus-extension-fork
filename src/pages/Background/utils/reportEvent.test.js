@@ -189,6 +189,19 @@ describe('attestation report context', () => {
     assert.equal(replayed.status, 'skipped');
   });
 
+  it('clamps resumed progress per field and never reports more outcomes than targets', async () => {
+    await initAttestationReportContext({ requestid: 'primus-1', targetCount: 2 });
+    await updateAttestationStepProgress('replayed', { completed: 2, skipped: 0, total: 2 });
+    await initAttestationReportContext({ requestid: 'primus-1', targetCount: 2 }); // respawn -> floor {2,0}
+    // completed must hold at its floor of 2; skipped cannot push the total past 2, so it stays 0: success.
+    await updateAttestationStepProgress('replayed', { completed: 1, skipped: 1, total: 2 });
+
+    const replayed = values[ATTESTATION_REPORT_CONTEXT_KEY].stepProgress.replayed;
+    assert.equal(replayed.completed, 2);
+    assert.equal(replayed.skipped, 0);
+    assert.equal(replayed.status, 'success');
+  });
+
   it('still lets in-process progress go down without a resume', async () => {
     await initAttestationReportContext({
       requestid: 'primus-1',

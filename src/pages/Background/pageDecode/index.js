@@ -148,6 +148,7 @@ const pageDecodeSessionQueue = createSerialQueue();
 let acceptedInitRequestid = null;
 const pageDecodeCaptureCheckpointQueue = createSerialQueue();
 const startPageDecodeAttestationSingleFlight = createSingleFlight();
+const reportDeliverySingleFlight = createSingleFlight();
 let replayedTargetKeys = new Set();
 let validatedTargetKeys = new Set();
 let skippedReplayTargetKeys = new Set();
@@ -225,6 +226,49 @@ const storeRequestsMap = (url, urlInfo) => {
 
   return requestsMap[url];
 };
+// Latch the capture checkpoint as complete at the ONE authoritative moment readiness fires (the READY
+// transition / webRequestIsReady). "Complete" must mean "readiness was reached" — recomputing a target
+// count in isolation can't capture every readiness gate (first-match flags, the SDK isTarget check), so a
+// count could read complete while readiness is still false and misroute a later interceptionFail to a
+// 00014 timeout. Tying completeness to the readiness event makes "complete checkpoint" <=> "was ready".
+const markPageDecodeCaptureReady = (requestid) => {
+  if (!requestid || activeTemplate?.requestid !== requestid) {
+    return Promise.resolve(false);
+  }
+  return pageDecodeCaptureCheckpointQueue.run(async () => {
+    const { [PAGE_DECODE_SESSION_KEY]: currentSession } =
+      await chrome.storage.local.get([PAGE_DECODE_SESSION_KEY]);
+    if (
+      activeTemplate?.requestid !== requestid ||
+      !checkpointWriteBelongsToSession(currentSession, requestid) ||
+      currentSession?.phase === PAGE_DECODE_PHASE.TERMINAL
+    ) {
+      // Request replaced, or this same request already went terminal: do not latch a completed capture.
+      return false;
+    }
+    const targetCount =
+      activeTemplate?.datasourceTemplate?.requests?.filter(
+        (request) => request.name !== 'first'
+      ).length || 0;
+    if (targetCount <= 0) {
+      return false;
+    }
+    captureActivityRevision += 1;
+    await chrome.storage.local.set({
+      [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: {
+        requestid,
+        observed: true,
+        lastCaptureAt: Date.now(),
+        revision: captureActivityRevision,
+        stage: 'ready',
+        matchedTargetCount: targetCount,
+        targetCount,
+      },
+    });
+    return true;
+  });
+};
+
 const recordExternalCaptureActivity = (requestid, stage, targetKey) => {
   if (!requestid || activeTemplate?.requestid !== requestid) {
     return Promise.resolve(false);
@@ -257,11 +301,9 @@ const recordExternalCaptureActivity = (requestid, stage, targetKey) => {
       lastCaptureAt: Date.now(),
       revision: captureActivityRevision,
       stage,
-      matchedTargetCount: mergeCapturedTargetCount(
-        currentCheckpoint,
-        requestid,
-        externalCapturedTargetKeys.size
-      ),
+      // Capture stages only heartbeat; completeness is latched by markPageDecodeCaptureReady at readiness.
+      // Merge preserves a prior ready latch for this requestid and never advances completeness on its own.
+      matchedTargetCount: mergeCapturedTargetCount(currentCheckpoint, requestid, 0),
       targetCount,
     };
     await chrome.storage.local.set({
@@ -978,15 +1020,26 @@ const deliverPageDecodeReport = async (entry, persist = true) => {
       });
     });
   }
-  const response = await eventReport({
-    eventType: entry.eventType,
-    rawData: { ...entry.rawData },
+  // De-dupe by reportEventId so two concurrent deliveries of the same entry (e.g. the terminal path and
+  // an init-time retry after a restart, or two retries) cannot POST it twice; they share one send.
+  return reportDeliverySingleFlight.run(entry.reportEventId, async () => {
+    // The outbox is the source of truth: if another delivery already sent and removed this entry (a
+    // sequential retry acting on an older snapshot, or the terminal path), do not POST it again.
+    const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
+      await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
+    if (!outbox[entry.reportEventId]) {
+      return undefined;
+    }
+    const response = await eventReport({
+      eventType: entry.eventType,
+      rawData: { ...entry.rawData },
+    });
+    if (response === undefined) {
+      throw new Error('event report did not return a response');
+    }
+    await removePageDecodeReportOutboxEntry(entry.reportEventId);
+    return response;
   });
-  if (response === undefined) {
-    throw new Error('event report did not return a response');
-  }
-  await removePageDecodeReportOutboxEntry(entry.reportEventId);
-  return response;
 };
 
 const retryPendingPageDecodeReports = async () => {
@@ -2292,6 +2345,22 @@ export const pageDecodeMsgListener = async (
         ) {
           return;
         }
+        // Readiness fired for this request: latch the capture checkpoint complete so a later
+        // interceptionFail (e.g. after a worker restart) is recognised as spurious, not a false 00013.
+        await markPageDecodeCaptureReady(requestidAtCheck);
+        // The latch awaits the checkpoint queue; during it the active request can be replaced by a newer
+        // init, OR this same request can go terminal on the session queue. Re-read the authoritative
+        // session and stop unless it is still this request and not terminal, so we never announce
+        // readiness or start attestation for a request that was replaced or cancelled mid-latch.
+        const { [PAGE_DECODE_SESSION_KEY]: latchedSession } =
+          await chrome.storage.local.get([PAGE_DECODE_SESSION_KEY]);
+        if (
+          !isCurrentReadinessCheck() ||
+          latchedSession?.requestid !== requestidAtCheck ||
+          latchedSession?.phase === PAGE_DECODE_PHASE.TERMINAL
+        ) {
+          return;
+        }
         console.log('all web requests are captured', requestsMap);
         sendMsgToDataSourcePage({
           type: 'pageDecode',
@@ -2304,7 +2373,11 @@ export const pageDecodeMsgListener = async (
         const { kaitoPrimusDisallowTabCreate } = await chrome.storage.local.get(
           ['kaitoPrimusDisallowTabCreate']
         );
-        if (kaitoPrimusDisallowTabCreate && activeTemplate.sdkVersion) {
+        if (
+          kaitoPrimusDisallowTabCreate &&
+          activeTemplate.sdkVersion &&
+          isCurrentReadinessCheck()
+        ) {
           await startPageDecodeAttestationFn();
         }
       }

@@ -122,11 +122,20 @@ export const updateAttestationStepProgress = (
     const floor = context.stepProgressFloor?.[step];
     const floorCompleted = Number(floor?.completed) || 0;
     const floorSkipped = Number(floor?.skipped) || 0;
-    if (completed + skipped < floorCompleted + floorSkipped) {
+    // Clamp each field to its floor independently: a resumed step must not regress on either count,
+    // and guarding only the sum lets completed drop while skipped rises (or vice versa).
+    if (completed < floorCompleted) {
       completed = floorCompleted;
+    }
+    if (skipped < floorSkipped) {
       skipped = floorSkipped;
     }
     const nextTotal = total ?? current.total ?? 0;
+    // Per-field floors can sum past the target; completed is authoritative, skipped only fills the rest,
+    // so a resumed step cannot report more outcomes than there are targets.
+    if (nextTotal > 0 && completed + skipped > nextTotal) {
+      skipped = Math.max(0, nextTotal - completed);
+    }
     const finished = completed + skipped;
     const status =
       nextTotal > 0 && finished >= nextTotal
