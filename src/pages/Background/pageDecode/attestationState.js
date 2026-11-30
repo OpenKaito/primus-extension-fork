@@ -123,12 +123,14 @@ export const shouldRecoverUnreported00013 = ({
   requestid,
   terminalResult,
   outboxHasReport,
+  alreadyDelivered,
 }) =>
   Boolean(
     requestid &&
       terminalResult?.requestid === requestid &&
       terminalResult?.failReason?.code === '00013' &&
-      !outboxHasReport
+      !outboxHasReport &&
+      !alreadyDelivered
   );
 
 export const checkpointWriteBelongsToSession = (session, requestid) =>

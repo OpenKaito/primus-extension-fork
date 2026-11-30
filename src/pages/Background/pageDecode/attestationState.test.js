@@ -451,6 +451,16 @@ describe('pageDecode authoritative attestation state', () => {
       }),
       false
     );
+    assert.equal(
+      shouldRecoverUnreported00013({
+        requestid: 'request-1',
+        terminalResult,
+        outboxHasReport: false,
+        alreadyDelivered: true,
+      }),
+      false,
+      'an already-delivered 00013 is not recovered even though the outbox no longer holds it'
+    );
     assert.equal(algorithmResultAlreadyReported('{"retcode":"0"}'), true);
     assert.equal(algorithmResultAlreadyReported('{"retcode":"2"}'), true);
     assert.equal(algorithmResultAlreadyReported('{"retcode":"1"}'), false);

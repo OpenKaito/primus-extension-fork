@@ -158,6 +158,10 @@ let chatgptReadyPollTimer = null;
 const CHATGPT_AUTH_HEADER_SESSION_KEY = 'kaitoChatGptAuthorizationHeader';
 const PAGE_DECODE_CAPTURE_CHECKPOINT_KEY = 'pageDecodeCaptureCheckpoint';
 const PAGE_DECODE_REPORT_OUTBOX_KEY = 'pageDecodeReportOutbox';
+// Stable ids of reports already delivered, so a recovery never re-POSTs one that was sent then removed
+// from the outbox (the outbox alone cannot tell "delivered" from "never existed"). Bounded like the outbox.
+const PAGE_DECODE_REPORT_DELIVERED_KEY = 'pageDecodeReportDelivered';
+const PAGE_DECODE_REPORT_DELIVERED_MAX = 50;
 const isChatGptTemplateTargetUrl = (url) => {
   if (getActiveTemplateDataSource() !== 'chatgpt' || !url) {
     return false;
@@ -984,17 +988,27 @@ const extraRequestFn = async () => {
     console.log('fetch chatgpt conversation error', e);
   }
 };
+// Called only after a report is successfully delivered: drop it from the outbox and record a delivered
+// marker so a later recovery won't re-POST it just because the outbox no longer holds it.
 const removePageDecodeReportOutboxEntry = (reportEventId) =>
   pageDecodeSessionQueue.run(async () => {
-    const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
-      await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
-    if (!outbox[reportEventId]) {
-      return;
-    }
+    const {
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {},
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: delivered = {},
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_REPORT_OUTBOX_KEY,
+      PAGE_DECODE_REPORT_DELIVERED_KEY,
+    ]);
     const nextOutbox = { ...outbox };
     delete nextOutbox[reportEventId];
+    const retainedDelivered = Object.fromEntries(
+      Object.entries({ ...delivered, [reportEventId]: Date.now() })
+        .sort(([, a], [, b]) => (Number(b) || 0) - (Number(a) || 0))
+        .slice(0, PAGE_DECODE_REPORT_DELIVERED_MAX)
+    );
     await chrome.storage.local.set({
       [PAGE_DECODE_REPORT_OUTBOX_KEY]: nextOutbox,
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: retainedDelivered,
     });
   });
 
@@ -1034,8 +1048,13 @@ const deliverPageDecodeReport = async (entry, persist = true) => {
       eventType: entry.eventType,
       rawData: { ...entry.rawData },
     });
-    if (response === undefined) {
-      throw new Error('event report did not return a response');
+    // Only a genuine success (rc === 0, the API-wide convention) clears the outbox and marks the report
+    // delivered. A rejected report still parses to a defined JSON body, so checking only for a response
+    // would drop it from the outbox and suppress its recovery; instead we throw and leave it to retry.
+    if (response?.rc !== 0) {
+      throw new Error(
+        `event report failed: ${response === undefined ? 'no response' : `rc=${response.rc}`}`
+      );
     }
     await removePageDecodeReportOutboxEntry(entry.reportEventId);
     return response;
@@ -1106,12 +1125,18 @@ const handle00013 = async (requestid, expectedCaptureRevision) => {
   const unreported00013EventId = `${requestid}:ATTESTATION_GENERATE:00013`;
   let recoverUnreported00013 = false;
   if (shouldIgnoreInterceptionFail(authoritativeState)) {
-    const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
-      await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
+    const {
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {},
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: delivered = {},
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_REPORT_OUTBOX_KEY,
+      PAGE_DECODE_REPORT_DELIVERED_KEY,
+    ]);
     recoverUnreported00013 = shouldRecoverUnreported00013({
       requestid,
       terminalResult: authoritativeState.terminalResult,
       outboxHasReport: Boolean(outbox[unreported00013EventId]),
+      alreadyDelivered: Boolean(delivered[unreported00013EventId]),
     });
     if (!recoverUnreported00013) {
       console.log('ignore interceptionFail because attestation is already active');
