@@ -19,9 +19,21 @@ const enqueueContextOperation = (operation) => {
 };
 
 const defaultStepProgress = () => ({
-  captured: { status: 'pending', completed: 0, total: 0 },
-  replayed: { status: 'pending', completed: 0, total: 0, skipped: 0 },
-  validated: { status: 'pending', completed: 0, total: 0 },
+  captured: { status: 'pending', completed: 0, total: 0, targets: [] },
+  replayed: {
+    status: 'pending',
+    completed: 0,
+    total: 0,
+    skipped: 0,
+    targets: [],
+  },
+  validated: { status: 'pending', completed: 0, total: 0, targets: [] },
+});
+
+const defaultStepTargetRecords = () => ({
+  captured: {},
+  replayed: {},
+  validated: {},
 });
 
 export const initAttestationReportContext = ({
@@ -57,6 +69,11 @@ export const initAttestationReportContext = ({
             steps: existing.steps || [],
             stepProgress: existing.stepProgress,
             stepProgressFloor: existing.stepProgress,
+            // Resume the per-target records too, else updateAttestationStepTarget
+            // rebuilds a stage's `targets` from an empty base and wipes the
+            // persisted per-stage failures we just restored into stepProgress.
+            stepTargetRecords:
+              existing.stepTargetRecords || defaultStepTargetRecords(),
           }
         : {};
     await chrome.storage.local.set({
@@ -73,6 +90,7 @@ export const initAttestationReportContext = ({
         attestOrigin,
         steps: [],
         stepProgress,
+        stepTargetRecords: defaultStepTargetRecords(),
         getAttestationResCount: 0,
         getAttestationResultResCount: 0,
         ...resumedProgress,
@@ -114,8 +132,7 @@ const updateAttestationReportContext = (update, expectedRequestid) =>
 
 export const updateAttestationStepProgress = (
   step,
-  { completed, total, skipped = 0 },
-  requestid
+  { completed, total, skipped = 0, targets, requestid }
 ) =>
   updateAttestationReportContext((context) => {
     const current = context.stepProgress?.[step] || {};
@@ -153,6 +170,7 @@ export const updateAttestationStepProgress = (
         status,
         completed,
         total: nextTotal,
+        ...(targets !== undefined && requestid ? { targets } : {}),
         ...(step === 'replayed' ? { skipped } : {}),
       },
     };
@@ -161,7 +179,48 @@ export const updateAttestationStepProgress = (
       (name) => stepProgress[name]?.status === 'success'
     );
     return { ...context, steps, stepProgress };
-  }, requestid || undefined);
+  }, requestid);
+
+export const updateAttestationStepTarget = (
+  step,
+  targetKey,
+  target,
+  requestid
+) => {
+  if (!requestid) {
+    return Promise.resolve();
+  }
+  return updateAttestationReportContext((context) => {
+    if (
+      !['captured', 'replayed', 'validated'].includes(step) ||
+      !targetKey
+    ) {
+      return context;
+    }
+    const stepTargetRecords = {
+      ...defaultStepTargetRecords(),
+      ...context.stepTargetRecords,
+      [step]: {
+        ...(context.stepTargetRecords?.[step] || {}),
+      },
+    };
+    if (target) {
+      stepTargetRecords[step][targetKey] = target;
+    } else {
+      delete stepTargetRecords[step][targetKey];
+    }
+    const stepProgress = {
+      ...defaultStepProgress(),
+      ...context.stepProgress,
+      [step]: {
+        ...defaultStepProgress()[step],
+        ...context.stepProgress?.[step],
+        targets: Object.values(stepTargetRecords[step]),
+      },
+    };
+    return { ...context, stepTargetRecords, stepProgress };
+  }, requestid);
+};
 
 export const recordAttestationAlgorithmResponse = (
   resMethodName,
