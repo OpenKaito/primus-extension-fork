@@ -1508,6 +1508,14 @@ export const pageDecodeMsgListener = async (
   if (name === 'getWebRequestReadyStatus') {
     return getAuthoritativePageDecodeState(params?.requestid);
   }
+  const resolveInterceptionFailure = async (checkInterceptionFailure) => {
+    const requestid = params?.requestid;
+    const result = await checkInterceptionFailure(requestid);
+    if (result?.captureInterrupted) {
+      return handleDataSourcePageDialogTimeout(processAlgorithmReq, requestid);
+    }
+    return result;
+  };
   if (name === 'init') {
     retryPendingPageDecodeReports().catch((error) => {
       console.log('pageDecode init report retry failed', error);
@@ -3792,7 +3800,7 @@ export const pageDecodeMsgListener = async (
       return handleEnd(request);
     }
     if (name === 'interceptionFail') {
-      return handleInterceptionFailAfterFinalReadiness(params?.requestid);
+      return resolveInterceptionFailure(handleInterceptionFailAfterFinalReadiness);
     }
     if (name === 'dataSourcePageDialogTimeout') {
       return handleDataSourcePageDialogTimeout(
@@ -3805,14 +3813,7 @@ export const pageDecodeMsgListener = async (
       return chandleClose(params, processAlgorithmReq);
     }
     if (name === 'interceptionFail') {
-      const result = await handle00013(params?.requestid);
-      if (result?.captureInterrupted) {
-        return handleDataSourcePageDialogTimeout(
-          processAlgorithmReq,
-          params?.requestid
-        );
-      }
-      return result;
+      return resolveInterceptionFailure(handle00013);
     }
     if (name === 'dataSourcePageDialogTimeout') {
       return handleDataSourcePageDialogTimeout(

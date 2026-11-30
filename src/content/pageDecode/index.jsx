@@ -428,7 +428,8 @@ function PadoCard() {
 
   return (
     <>
-      {(activeRequest.dataSourceId === 'chatgpt' && isReadyFetch) ||
+      {status === 'result' ||
+      isReadyFetch ||
       activeRequest.dataSourceId !== 'chatgpt' ? (
         <div className={`pado-extension-card  ${status}`}>
           <div className="pado-extension-left">
