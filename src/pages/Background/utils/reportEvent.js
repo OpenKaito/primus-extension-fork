@@ -43,12 +43,39 @@ export const initAttestationReportContext = ({
   templateId,
   attConditions,
   targetCount = 0,
+  source,
+  schemaType,
+  sigFormat,
+  event,
+  attestOrigin,
 }) =>
   enqueueContextOperation(async () => {
     const stepProgress = defaultStepProgress();
     Object.values(stepProgress).forEach((step) => {
       step.total = targetCount;
     });
+    const stored = await chrome.storage.local.get([
+      ATTESTATION_REPORT_CONTEXT_KEY,
+    ]);
+    const existing = stored[ATTESTATION_REPORT_CONTEXT_KEY];
+    // A same-request re-init only happens after the worker restarted with the
+    // session still capturing; its in-memory progress is gone, so keep the
+    // persisted progress and use it as a floor for later writes.
+    const resumedProgress =
+      Boolean(requestid) &&
+      existing?.requestid === requestid &&
+      existing.stepProgress
+        ? {
+            steps: existing.steps || [],
+            stepProgress: existing.stepProgress,
+            stepProgressFloor: existing.stepProgress,
+            // Resume the per-target records too, else updateAttestationStepTarget
+            // rebuilds a stage's `targets` from an empty base and wipes the
+            // persisted per-stage failures we just restored into stepProgress.
+            stepTargetRecords:
+              existing.stepTargetRecords || defaultStepTargetRecords(),
+          }
+        : {};
     await chrome.storage.local.set({
       [ATTESTATION_REPORT_CONTEXT_KEY]: {
         address,
@@ -56,11 +83,17 @@ export const initAttestationReportContext = ({
         kaitoRequestId,
         templateId,
         attConditions,
+        source,
+        schemaType,
+        sigFormat,
+        event,
+        attestOrigin,
         steps: [],
         stepProgress,
         stepTargetRecords: defaultStepTargetRecords(),
         getAttestationResCount: 0,
         getAttestationResultResCount: 0,
+        ...resumedProgress,
       },
     });
   });
@@ -103,7 +136,23 @@ export const updateAttestationStepProgress = (
 ) =>
   updateAttestationReportContext((context) => {
     const current = context.stepProgress?.[step] || {};
+    const floor = context.stepProgressFloor?.[step];
+    const floorCompleted = Number(floor?.completed) || 0;
+    const floorSkipped = Number(floor?.skipped) || 0;
+    // Clamp each field to its floor independently: a resumed step must not regress on either count,
+    // and guarding only the sum lets completed drop while skipped rises (or vice versa).
+    if (completed < floorCompleted) {
+      completed = floorCompleted;
+    }
+    if (skipped < floorSkipped) {
+      skipped = floorSkipped;
+    }
     const nextTotal = total ?? current.total ?? 0;
+    // Per-field floors can sum past the target; completed is authoritative, skipped only fills the rest,
+    // so a resumed step cannot report more outcomes than there are targets.
+    if (nextTotal > 0 && completed + skipped > nextTotal) {
+      skipped = Math.max(0, nextTotal - completed);
+    }
     const finished = completed + skipped;
     const status =
       nextTotal > 0 && finished >= nextTotal
@@ -111,8 +160,8 @@ export const updateAttestationStepProgress = (
           ? 'skipped'
           : 'success'
         : completed > 0 || skipped > 0
-          ? 'partial'
-          : 'pending';
+        ? 'partial'
+        : 'pending';
     const stepProgress = {
       ...defaultStepProgress(),
       ...context.stepProgress,
@@ -243,8 +292,7 @@ export const enrichAttestationReportRawData = async (eventType, rawData) => {
       getAttestationRes: context.getAttestationRes ?? null,
       getAttestationResultRes: context.getAttestationResultRes ?? null,
       getAttestationResCount: context.getAttestationResCount || 0,
-      getAttestationResultResCount:
-        context.getAttestationResultResCount || 0,
+      getAttestationResultResCount: context.getAttestationResultResCount || 0,
     };
   }
   return enriched;

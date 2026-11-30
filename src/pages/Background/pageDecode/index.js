@@ -74,9 +74,10 @@ import {
   sendMsgToTab,
 } from '../utils/utils';
 import {
-  addSDKParamsToReportParamsFn,
   ATTESTATION_REPORT_CONTEXT_KEY,
+  addSDKParamsToReportParamsFn,
   clearAttestationReportContext,
+  enrichAttestationReportRawData,
   initAttestationReportContext,
   updateAttestationStepProgress,
   updateAttestationStepTarget,
@@ -88,6 +89,23 @@ import {
   describeTargetCheck,
   mergeTargetCheck,
 } from './targetCheckDiag.js';
+import {
+  PAGE_DECODE_PHASE,
+  PAGE_DECODE_SESSION_KEY,
+  createSerialQueue,
+  createSingleFlight,
+  algorithmResultAlreadyReported,
+  checkpointWriteBelongsToSession,
+  isDuplicatePageDecodeInit,
+  mergeCapturedTargetCount,
+  pageDecodeSessionBelongsToRequest,
+  resolveInitCaptureCheckpoint,
+  resolvePageDecodeAttestationState,
+  shouldRecoverUnreported00013,
+  shouldReplacePageDecodeSession,
+  shouldTreatAsCaptureInterrupted,
+  transitionPageDecodeSession,
+} from './attestationState.js';
 import {
   extraRequestFn2,
   extraRequestHtmlFn,
@@ -116,6 +134,7 @@ let terminalResult = null;
 let operationType = null;
 let RequestsHasCompleted = false;
 let formatAlgorithmParams = null;
+let captureActivityRevision = 0;
 let preAlgorithmStatus = '';
 let preAlgorithmTimer = null;
 let preAlgorithmFlag = false;
@@ -127,13 +146,25 @@ let onCompletedFn = () => {};
 let requestsMap = {};
 let reportRequestIds = [];
 let hasStartedPageDecodeAttestation = false;
+const pageDecodeSessionQueue = createSerialQueue();
+let acceptedInitRequestid = null;
+const pageDecodeCaptureCheckpointQueue = createSerialQueue();
+const startPageDecodeAttestationSingleFlight = createSingleFlight();
+const reportDeliverySingleFlight = createSingleFlight();
 let replayedTargetKeys = new Set();
 let validatedTargetKeys = new Set();
 let skippedReplayTargetKeys = new Set();
+let externalCapturedTargetKeys = new Set();
 let capturedTargetFailureEvidence = new Map();
 let chatgptAuthorizationHeader = '';
 let chatgptReadyPollTimer = null;
 const CHATGPT_AUTH_HEADER_SESSION_KEY = 'kaitoChatGptAuthorizationHeader';
+const PAGE_DECODE_CAPTURE_CHECKPOINT_KEY = 'pageDecodeCaptureCheckpoint';
+const PAGE_DECODE_REPORT_OUTBOX_KEY = 'pageDecodeReportOutbox';
+// Stable ids of reports already delivered, so a recovery never re-POSTs one that was sent then removed
+// from the outbox (the outbox alone cannot tell "delivered" from "never existed"). Bounded like the outbox.
+const PAGE_DECODE_REPORT_DELIVERED_KEY = 'pageDecodeReportDelivered';
+const PAGE_DECODE_REPORT_DELIVERED_MAX = 50;
 const isChatGptTemplateTargetUrl = (url) => {
   if (getActiveTemplateDataSource() !== 'chatgpt' || !url) {
     return false;
@@ -180,7 +211,9 @@ const removeRequestsMap = async (url) => {
   //   'https://www.tiktok.com/passport/web/account/info/',
   //   'https://api.x.com/1.1/account/settings.json',
   // ]);
-  delete requestsMap[url];
+  if (Object.prototype.hasOwnProperty.call(requestsMap, url)) {
+    delete requestsMap[url];
+  }
 };
 const storeRequestsMap = (url, urlInfo) => {
   const lastStoreRequestObj = requestsMap[url] || {};
@@ -199,6 +232,92 @@ const storeRequestsMap = (url, urlInfo) => {
   });
 
   return requestsMap[url];
+};
+// Latch the capture checkpoint as complete at the ONE authoritative moment readiness fires (the READY
+// transition / webRequestIsReady). "Complete" must mean "readiness was reached" — recomputing a target
+// count in isolation can't capture every readiness gate (first-match flags, the SDK isTarget check), so a
+// count could read complete while readiness is still false and misroute a later interceptionFail to a
+// 00014 timeout. Tying completeness to the readiness event makes "complete checkpoint" <=> "was ready".
+const markPageDecodeCaptureReady = (requestid) => {
+  if (!requestid || activeTemplate?.requestid !== requestid) {
+    return Promise.resolve(false);
+  }
+  return pageDecodeCaptureCheckpointQueue.run(async () => {
+    const { [PAGE_DECODE_SESSION_KEY]: currentSession } =
+      await chrome.storage.local.get([PAGE_DECODE_SESSION_KEY]);
+    if (
+      activeTemplate?.requestid !== requestid ||
+      !checkpointWriteBelongsToSession(currentSession, requestid) ||
+      currentSession?.phase === PAGE_DECODE_PHASE.TERMINAL
+    ) {
+      // Request replaced, or this same request already went terminal: do not latch a completed capture.
+      return false;
+    }
+    const targetCount =
+      activeTemplate?.datasourceTemplate?.requests?.filter(
+        (request) => request.name !== 'first'
+      ).length || 0;
+    if (targetCount <= 0) {
+      return false;
+    }
+    captureActivityRevision += 1;
+    await chrome.storage.local.set({
+      [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: {
+        requestid,
+        observed: true,
+        lastCaptureAt: Date.now(),
+        revision: captureActivityRevision,
+        stage: 'ready',
+        matchedTargetCount: targetCount,
+        targetCount,
+      },
+    });
+    return true;
+  });
+};
+
+const recordExternalCaptureActivity = (requestid, stage, targetKey) => {
+  if (!requestid || activeTemplate?.requestid !== requestid) {
+    return Promise.resolve(false);
+  }
+  return pageDecodeCaptureCheckpointQueue.run(async () => {
+    const {
+      [PAGE_DECODE_SESSION_KEY]: currentSession,
+      [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: currentCheckpoint,
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_SESSION_KEY,
+      PAGE_DECODE_CAPTURE_CHECKPOINT_KEY,
+    ]);
+    if (
+      activeTemplate?.requestid !== requestid ||
+      !checkpointWriteBelongsToSession(currentSession, requestid)
+    ) {
+      return false;
+    }
+    if (targetKey) {
+      externalCapturedTargetKeys.add(String(targetKey));
+    }
+    captureActivityRevision += 1;
+    const targetCount =
+      activeTemplate?.datasourceTemplate?.requests?.filter(
+        (request) => request.name !== 'first'
+      ).length || 0;
+    const checkpoint = {
+      requestid,
+      observed: true,
+      lastCaptureAt: Date.now(),
+      revision: captureActivityRevision,
+      stage,
+      // Capture stages only heartbeat; completeness is latched by markPageDecodeCaptureReady at readiness.
+      // Merge preserves a prior ready latch for this requestid and never advances completeness on its own.
+      matchedTargetCount: mergeCapturedTargetCount(currentCheckpoint, requestid, 0),
+      targetCount,
+    };
+    await chrome.storage.local.set({
+      [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: checkpoint,
+    });
+    return true;
+  });
 };
 const redactRequestsMapForKaitoDebug = () =>
   Object.fromEntries(
@@ -247,6 +366,15 @@ const getHeaderValue = (headers = {}, headerName = '') => {
 
 const hasAuthorizationHeader = (headers = {}) => {
   return !!getHeaderValue(headers, 'authorization');
+};
+
+const detachPageDecodeWebRequestListeners = () => {
+  if (!chrome.webRequest) {
+    return;
+  }
+  chrome.webRequest.onBeforeSendHeaders.removeListener(onBeforeSendHeadersFn);
+  chrome.webRequest.onBeforeRequest.removeListener(onBeforeRequestFn);
+  chrome.webRequest.onCompleted.removeListener(onCompletedFn);
 };
 
 const getCapturedTargetFailures = (templateRequests = []) =>
@@ -394,11 +522,13 @@ const resetVarsFn = () => {
   preAlgorithmFlag = false;
   chatgptHasLogin = false;
   requestsMap = {};
+  captureActivityRevision = 0;
   reportRequestIds = [];
   hasStartedPageDecodeAttestation = false;
   replayedTargetKeys = new Set();
   validatedTargetKeys = new Set();
   skippedReplayTargetKeys = new Set();
+  externalCapturedTargetKeys = new Set();
   capturedTargetFailureEvidence = new Map();
   chatgptAuthorizationHeader = '';
   if (chatgptReadyPollTimer) {
@@ -406,6 +536,169 @@ const resetVarsFn = () => {
     chatgptReadyPollTimer = null;
   }
   chrome.runtime.onMessage.removeListener(listenerFn);
+  detachPageDecodeWebRequestListeners();
+};
+
+const transitionPageDecodeSessionState = ({
+  requestid,
+  phase,
+  terminalResult: nextTerminalResult,
+  replace = false,
+  allowedFrom,
+  storageEntries = {},
+  guard,
+  reportEntry,
+  createdAt,
+}) =>
+  pageDecodeSessionQueue.run(async () => {
+    const {
+      [PAGE_DECODE_SESSION_KEY]: currentSession,
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: currentOutbox = {},
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_SESSION_KEY,
+      PAGE_DECODE_REPORT_OUTBOX_KEY,
+    ]);
+    if (guard && !guard()) {
+      return {
+        applied: false,
+        guardRejected: true,
+        session: currentSession || null,
+      };
+    }
+    const transition = transitionPageDecodeSession(currentSession, {
+      requestid,
+      phase,
+      terminalResult: nextTerminalResult,
+      replace,
+      allowedFrom,
+      createdAt,
+    });
+    if (!transition.applied) {
+      return transition;
+    }
+    const nextEntries = {
+      [PAGE_DECODE_SESSION_KEY]: transition.session,
+      ...storageEntries,
+    };
+    if (reportEntry?.reportEventId) {
+      const nextOutbox = {
+        ...currentOutbox,
+        [reportEntry.reportEventId]: reportEntry,
+      };
+      nextEntries[PAGE_DECODE_REPORT_OUTBOX_KEY] = Object.fromEntries(
+        Object.entries(nextOutbox)
+          .sort(
+            ([, left], [, right]) =>
+              (right.createdAt || 0) - (left.createdAt || 0)
+          )
+          .slice(0, 50)
+      );
+    }
+    await chrome.storage.local.set(nextEntries);
+    return transition;
+  });
+
+const initializePageDecodeSession = (
+  requestid,
+  { startedAt, targetCount } = {}
+) =>
+  pageDecodeSessionQueue.run(async () => {
+    if (!requestid) {
+      return { applied: false, session: null };
+    }
+    const {
+      activeRequestAttestation,
+      [PAGE_DECODE_SESSION_KEY]: currentSession,
+    } = await chrome.storage.local.get([
+      'activeRequestAttestation',
+      PAGE_DECODE_SESSION_KEY,
+    ]);
+    if (
+      isDuplicatePageDecodeInit({
+        currentSession,
+        requestid,
+        acceptedInitRequestid,
+      })
+    ) {
+      return { applied: false, duplicate: true, session: currentSession };
+    }
+    if (
+      !shouldReplacePageDecodeSession({
+        currentSession,
+        requestid,
+        startedAt,
+      })
+    ) {
+      return { applied: false, stale: true, session: currentSession };
+    }
+    detachPageDecodeWebRequestListeners();
+    let storedRequestid;
+    try {
+      storedRequestid = JSON.parse(activeRequestAttestation || '{}').requestid;
+    } catch (error) {
+      storedRequestid = null;
+    }
+    if (storedRequestid && storedRequestid !== requestid) {
+      await chrome.storage.local.remove([
+        'beginAttest',
+        'activeRequestAttestation',
+        'getAttestationResultRes',
+      ]);
+    }
+    const transition = transitionPageDecodeSession(null, {
+      requestid,
+      phase: PAGE_DECODE_PHASE.CAPTURING,
+      replace: true,
+      now: Number(startedAt) || Date.now(),
+    });
+    await pageDecodeCaptureCheckpointQueue.run(async () => {
+      const { [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: existingCheckpoint } =
+        await chrome.storage.local.get([PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]);
+      await chrome.storage.local.set({
+        [PAGE_DECODE_SESSION_KEY]: transition.session,
+        [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: resolveInitCaptureCheckpoint(
+          existingCheckpoint,
+          requestid,
+          targetCount ??
+            activeTemplate?.datasourceTemplate?.requests?.filter(
+              (request) => request.name !== 'first'
+            ).length ??
+            0
+        ),
+      });
+    });
+    acceptedInitRequestid = requestid;
+    return transition;
+  });
+
+const getAuthoritativePageDecodeState = async (requestid) => {
+  const {
+    [PAGE_DECODE_SESSION_KEY]: pageDecodeSession,
+    beginAttest,
+    activeRequestAttestation,
+    padoZKAttestationJSSDKAttestationPresetParams,
+    [ATTESTATION_REPORT_CONTEXT_KEY]: attestationReportContext,
+  } = await chrome.storage.local.get([
+    PAGE_DECODE_SESSION_KEY,
+    'beginAttest',
+    'activeRequestAttestation',
+    'padoZKAttestationJSSDKAttestationPresetParams',
+    ATTESTATION_REPORT_CONTEXT_KEY,
+  ]);
+
+  return resolvePageDecodeAttestationState({
+    requestid,
+    pageDecodeSession,
+    activeTemplateRequestid: activeTemplate?.requestid,
+    isReady: isReadyRequest,
+    hasStarted: hasStartedPageDecodeAttestation,
+    terminalResult,
+    beginAttest,
+    activeRequestAttestation,
+    attestationPresetParams:
+      padoZKAttestationJSSDKAttestationPresetParams,
+    attestationReportContext,
+  });
 };
 const getChatGptAuthorizationHeader = () => {
   if (chatgptAuthorizationHeader) {
@@ -834,13 +1127,123 @@ const extraRequestFn = async () => {
     console.log('fetch chatgpt conversation error', e);
   }
 };
-const eventReportGenerateFn = async (rawData) => {
-  var eventInfo = {
-    eventType: 'ATTESTATION_GENERATE',
-    rawData,
-  };
-  eventReport(eventInfo);
+// Called only after a report is successfully delivered: drop it from the outbox and record a delivered
+// marker so a later recovery won't re-POST it just because the outbox no longer holds it.
+const removePageDecodeReportOutboxEntry = (reportEventId) =>
+  pageDecodeSessionQueue.run(async () => {
+    const {
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {},
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: delivered = {},
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_REPORT_OUTBOX_KEY,
+      PAGE_DECODE_REPORT_DELIVERED_KEY,
+    ]);
+    const nextOutbox = { ...outbox };
+    delete nextOutbox[reportEventId];
+    const retainedDelivered = Object.fromEntries(
+      Object.entries({ ...delivered, [reportEventId]: Date.now() })
+        .sort(([, a], [, b]) => (Number(b) || 0) - (Number(a) || 0))
+        .slice(0, PAGE_DECODE_REPORT_DELIVERED_MAX)
+    );
+    await chrome.storage.local.set({
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: nextOutbox,
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: retainedDelivered,
+    });
+  });
+
+const deliverPageDecodeReport = async (entry, persist = true) => {
+  if (persist) {
+    await pageDecodeSessionQueue.run(async () => {
+      const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
+        await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
+      const nextOutbox = {
+        ...outbox,
+        [entry.reportEventId]: entry,
+      };
+      const retainedOutbox = Object.fromEntries(
+        Object.entries(nextOutbox)
+          .sort(
+            ([, left], [, right]) =>
+              (right.createdAt || 0) - (left.createdAt || 0)
+          )
+          .slice(0, 50)
+      );
+      await chrome.storage.local.set({
+        [PAGE_DECODE_REPORT_OUTBOX_KEY]: retainedOutbox,
+      });
+    });
+  }
+  // De-dupe by reportEventId so two concurrent deliveries of the same entry (e.g. the terminal path and
+  // an init-time retry after a restart, or two retries) cannot POST it twice; they share one send.
+  return reportDeliverySingleFlight.run(entry.reportEventId, async () => {
+    // The outbox is the source of truth: if another delivery already sent and removed this entry (a
+    // sequential retry acting on an older snapshot, or the terminal path), do not POST it again.
+    const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
+      await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
+    if (!outbox[entry.reportEventId]) {
+      return undefined;
+    }
+    const response = await eventReport({
+      eventType: entry.eventType,
+      rawData: { ...entry.rawData },
+    });
+    // Only a genuine success (rc === 0, the API-wide convention) clears the outbox and marks the report
+    // delivered. A rejected report still parses to a defined JSON body, so checking only for a response
+    // would drop it from the outbox and suppress its recovery; instead we throw and leave it to retry.
+    if (response?.rc !== 0) {
+      throw new Error(
+        `event report failed: ${response === undefined ? 'no response' : `rc=${response.rc}`}`
+      );
+    }
+    await removePageDecodeReportOutboxEntry(entry.reportEventId);
+    return response;
+  });
 };
+
+const retryPendingPageDecodeReports = async () => {
+  const { [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {} } =
+    await chrome.storage.local.get([PAGE_DECODE_REPORT_OUTBOX_KEY]);
+  for (const entry of Object.values(outbox)) {
+    try {
+      await deliverPageDecodeReport(entry, false);
+    } catch (error) {
+      console.log('retry pageDecode report failed', entry.reportEventId, error);
+    }
+  }
+};
+
+const buildPageDecodeReportEntry = async (rawData) => {
+  const eventType = 'ATTESTATION_GENERATE';
+  let enrichedRawData = rawData;
+  try {
+    enrichedRawData = await enrichAttestationReportRawData(eventType, rawData);
+  } catch (error) {
+    console.log('enrich pageDecode report failed', error);
+  }
+  const reportEventId = `${rawData.requestid}:${eventType}:${
+    rawData.detail?.code || 'unknown'
+  }`;
+  return {
+    reportEventId,
+    eventType,
+    rawData: {
+      ...enrichedRawData,
+      reportEventId,
+    },
+    createdAt: Date.now(),
+  };
+};
+
+const eventReportGenerateFn = async (rawData) =>
+  deliverPageDecodeReport(await buildPageDecodeReportEntry(rawData));
+retryPendingPageDecodeReports().catch((error) => {
+  console.log('initial pageDecode report retry failed', error);
+});
+const shouldIgnoreInterceptionFail = (state) =>
+  !state.isCurrentRequest ||
+  state.isReady ||
+  state.hasStarted ||
+  Boolean(state.terminalResult);
 const recordTargetCheck = async (templateUrl, check) => {
   try {
     const { [TARGET_CHECK_DEBUG_KEY]: record } = await chrome.storage.local.get(
@@ -853,7 +1256,59 @@ const recordTargetCheck = async (templateUrl, check) => {
     console.log('record target check error', e);
   }
 };
-const handle00013 = async () => {
+const handle00013 = async (requestid, expectedCaptureRevision) => {
+  let authoritativeState = await getAuthoritativePageDecodeState(requestid);
+  if (!requestid && authoritativeState.requestid) {
+    return { accepted: false, ...authoritativeState };
+  }
+  const unreported00013EventId = `${requestid}:ATTESTATION_GENERATE:00013`;
+  let recoverUnreported00013 = false;
+  if (shouldIgnoreInterceptionFail(authoritativeState)) {
+    const {
+      [PAGE_DECODE_REPORT_OUTBOX_KEY]: outbox = {},
+      [PAGE_DECODE_REPORT_DELIVERED_KEY]: delivered = {},
+    } = await chrome.storage.local.get([
+      PAGE_DECODE_REPORT_OUTBOX_KEY,
+      PAGE_DECODE_REPORT_DELIVERED_KEY,
+    ]);
+    recoverUnreported00013 = shouldRecoverUnreported00013({
+      requestid,
+      terminalResult: authoritativeState.terminalResult,
+      outboxHasReport: Boolean(outbox[unreported00013EventId]),
+      alreadyDelivered: Boolean(delivered[unreported00013EventId]),
+    });
+    if (!recoverUnreported00013) {
+      console.log('ignore interceptionFail because attestation is already active');
+      return { accepted: false, ...authoritativeState };
+    }
+  }
+  if (!recoverUnreported00013 && requestid) {
+    const { [PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]: captureCheckpoint } =
+      await chrome.storage.local.get([PAGE_DECODE_CAPTURE_CHECKPOINT_KEY]);
+    if (
+      shouldTreatAsCaptureInterrupted({
+        recoverUnreported00013,
+        requestid,
+        checkpoint: captureCheckpoint,
+      })
+    ) {
+      return {
+        accepted: false,
+        captureInterrupted: true,
+        ...authoritativeState,
+      };
+    }
+  }
+  const errorObj = {
+    code: '00013',
+    sourcePageTip: 'Target data missing',
+  };
+  const nextTerminalResult = {
+    result: 'warn',
+    failReason: errorObj,
+    requestid: requestid || activeTemplate?.requestid,
+  };
+
   let rawData = {};
   let baseRawData = {
     status: 'FAILED',
@@ -867,10 +1322,12 @@ const handle00013 = async () => {
     padoZKAttestationJSSDKBeginAttest,
     padoZKAttestationJSSDKAttestationPresetParams,
     activeRequestAttestation,
+    [ATTESTATION_REPORT_CONTEXT_KEY]: attestationReportContext,
   } = await chrome.storage.local.get([
     'padoZKAttestationJSSDKBeginAttest',
     'padoZKAttestationJSSDKAttestationPresetParams',
     'activeRequestAttestation',
+    ATTESTATION_REPORT_CONTEXT_KEY,
   ]);
   if (padoZKAttestationJSSDKBeginAttest) {
     if (padoZKAttestationJSSDKAttestationPresetParams) {
@@ -878,9 +1335,10 @@ const handle00013 = async () => {
         padoZKAttestationJSSDKAttestationPresetParams
       );
       if (
+        (!requestid ||
+          parsedActiveRequestAttestation.requestid === requestid) &&
         !reportRequestIds.includes(parsedActiveRequestAttestation.requestid)
       ) {
-        reportRequestIds.push(parsedActiveRequestAttestation.requestid);
         const userAddress = parsedActiveRequestAttestation?.ext
           ?.appSignParameters
           ? JSON.parse(parsedActiveRequestAttestation.ext.appSignParameters)
@@ -902,8 +1360,6 @@ const handle00013 = async () => {
           rawData.event = parsedActiveRequestAttestation.event;
         }
         rawData = await addSDKParamsToReportParamsFn(rawData);
-        await finalizeAttestationTargetsFor00013(rawData.requestid);
-        await eventReportGenerateFn(rawData);
       }
     }
   } else {
@@ -912,9 +1368,10 @@ const handle00013 = async () => {
         activeRequestAttestation
       );
       if (
+        (!requestid ||
+          parsedActiveRequestAttestation.requestid === requestid) &&
         !reportRequestIds.includes(parsedActiveRequestAttestation.requestid)
       ) {
-        reportRequestIds.push(parsedActiveRequestAttestation.requestid);
         rawData = {
           source: parsedActiveRequestAttestation.source,
           schemaType: parsedActiveRequestAttestation.schemaType,
@@ -926,21 +1383,151 @@ const handle00013 = async () => {
         if (parsedActiveRequestAttestation.event) {
           rawData.event = parsedActiveRequestAttestation.event;
         }
-        await finalizeAttestationTargetsFor00013(rawData.requestid);
-        await eventReportGenerateFn(rawData);
       }
     }
   }
-  errorFn({
-    title:
-      'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
-    desc: 'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
-    code: '00013',
+  const fallbackRequestid =
+    requestid ||
+    attestationReportContext?.requestid ||
+    activeTemplate?.requestid;
+  if (
+    Object.keys(rawData).length === 0 &&
+    fallbackRequestid &&
+    !reportRequestIds.includes(fallbackRequestid) &&
+    (!attestationReportContext?.requestid ||
+      attestationReportContext.requestid === fallbackRequestid)
+  ) {
+    const fallbackContext = attestationReportContext || activeTemplate || {};
+    rawData = {
+      source:
+        fallbackContext.source ||
+        fallbackContext.dataSource ||
+        fallbackContext.dataSourceId,
+      schemaType: fallbackContext.schemaType,
+      sigFormat: fallbackContext.sigFormat,
+      event: fallbackContext.event || fallbackContext.attestOrigin,
+      attestOrigin: fallbackContext.attestOrigin,
+      templateId:
+        fallbackContext.templateId ||
+        fallbackContext.attTemplateID ||
+        fallbackContext.id,
+      address: fallbackContext.address || fallbackContext.user?.address,
+      requestid: fallbackRequestid,
+      ...baseRawData,
+    };
+    rawData = await addSDKParamsToReportParamsFn(rawData);
+  }
+  if (Object.keys(rawData).length > 0 && rawData.requestid) {
+    // Populate per-stage captured-target failures into the report context before the single report
+    // entry is built, so the one 00013 delivery carries them (replaces the per-branch finalize+report
+    // #28 did inline, which the unified single-flight delivery here would otherwise double-POST).
+    await finalizeAttestationTargetsFor00013(rawData.requestid);
+  }
+  const reportEntry =
+    Object.keys(rawData).length > 0
+      ? await buildPageDecodeReportEntry(rawData)
+      : null;
+  if (requestid && !recoverUnreported00013) {
+    const captureRevisionGuard =
+      expectedCaptureRevision === undefined
+        ? undefined
+        : () => captureActivityRevision === expectedCaptureRevision;
+    let failureTransition = await transitionPageDecodeSessionState({
+      requestid,
+      phase: PAGE_DECODE_PHASE.TERMINAL,
+      terminalResult: nextTerminalResult,
+      allowedFrom: [PAGE_DECODE_PHASE.CAPTURING],
+      guard: captureRevisionGuard,
+      reportEntry,
+    });
+    if (!failureTransition.applied && !failureTransition.session) {
+      failureTransition = await transitionPageDecodeSessionState({
+        requestid,
+        phase: PAGE_DECODE_PHASE.TERMINAL,
+        terminalResult: nextTerminalResult,
+        replace: true,
+        createdAt: 0,
+        guard: captureRevisionGuard,
+        reportEntry,
+      });
+    }
+    if (failureTransition.guardRejected) {
+      authoritativeState = await getAuthoritativePageDecodeState(requestid);
+      return {
+        accepted: false,
+        retryReadiness: true,
+        ...authoritativeState,
+      };
+    }
+    if (!failureTransition.applied) {
+      authoritativeState = await getAuthoritativePageDecodeState(requestid);
+      return { accepted: false, ...authoritativeState };
+    }
+  }
+  terminalResult = nextTerminalResult;
+  const completionTasks = [];
+  if (reportEntry) {
+    if (rawData.requestid) {
+      reportRequestIds.push(rawData.requestid);
+    }
+    completionTasks.push({
+      name: 'event report',
+      promise: deliverPageDecodeReport(reportEntry, recoverUnreported00013),
+    });
+  }
+  completionTasks.push({
+    name: 'SDK notification',
+    promise: errorFn({
+      title:
+        'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
+      desc: 'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
+      code: '00013',
+    }),
   });
+  const completionResults = await Promise.allSettled(
+    completionTasks.map(({ promise }) => promise)
+  );
+  completionResults.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      console.log(
+        `00013 ${completionTasks[index].name} failed`,
+        result.reason
+      );
+    }
+  });
+  authoritativeState = await getAuthoritativePageDecodeState(requestid);
+  return {
+    accepted: true,
+    ...authoritativeState,
+    terminalResult: nextTerminalResult,
+  };
 };
 
-const handleDataSourcePageDialogTimeout = async (processAlgorithmReq) => {
+const handleDataSourcePageDialogTimeout = async (
+  processAlgorithmReq,
+  requestid
+) => {
+  let authoritativeState = await getAuthoritativePageDecodeState(requestid);
+  if (!requestid && authoritativeState.requestid) {
+    return { accepted: false, ...authoritativeState };
+  }
+  if (!authoritativeState.isCurrentRequest) {
+    return { accepted: false, ...authoritativeState };
+  }
+  const timeoutRequestid =
+    requestid || activeTemplate?.requestid || authoritativeState.requestid;
+  const timeoutTerminalResult = {
+    result: 'warn',
+    failReason: {
+      code: '00002',
+      sourcePageTip: 'Request Timed Out',
+    },
+    requestid: timeoutRequestid,
+  };
+
   let rawData = {};
+  let timeoutReportRawData = null;
+  let pendingReportRequestid = null;
   let baseRawData = {
     status: 'FAILED',
     reason: 'Something went wrong',
@@ -953,39 +1540,27 @@ const handleDataSourcePageDialogTimeout = async (processAlgorithmReq) => {
     padoZKAttestationJSSDKBeginAttest,
     padoZKAttestationJSSDKAttestationPresetParams,
     activeRequestAttestation,
+    [ATTESTATION_REPORT_CONTEXT_KEY]: attestationReportContext,
+    beginAttest,
+    getAttestationResultRes,
   } = await chrome.storage.local.get([
     'padoZKAttestationJSSDKBeginAttest',
     'padoZKAttestationJSSDKAttestationPresetParams',
     'activeRequestAttestation',
+    ATTESTATION_REPORT_CONTEXT_KEY,
+    'beginAttest',
+    'getAttestationResultRes',
   ]);
-  const eventReportFn = async (rawData) => {
-    const { beginAttest, getAttestationResultRes } =
-      await chrome.storage.local.get([
-        'beginAttest',
-        'getAttestationResultRes',
-      ]);
-
-    if (beginAttest === '1') {
-      rawData.getAttestationResultRes = getAttestationResultRes;
-    }
-
-    if (!getAttestationResultRes) {
-      var eventInfo = {
-        eventType: 'ATTESTATION_GENERATE',
-        rawData,
-      };
-      eventReport(eventInfo);
-    }
-  };
   if (padoZKAttestationJSSDKBeginAttest) {
     if (padoZKAttestationJSSDKAttestationPresetParams) {
       const parsedActiveRequestAttestation = JSON.parse(
         padoZKAttestationJSSDKAttestationPresetParams
       );
       if (
+        parsedActiveRequestAttestation.requestid === timeoutRequestid &&
         !reportRequestIds.includes(parsedActiveRequestAttestation.requestid)
       ) {
-        reportRequestIds.push(parsedActiveRequestAttestation.requestid);
+        pendingReportRequestid = parsedActiveRequestAttestation.requestid;
         const userAddress = parsedActiveRequestAttestation?.ext
           ?.appSignParameters
           ? JSON.parse(parsedActiveRequestAttestation.ext.appSignParameters)
@@ -1007,7 +1582,7 @@ const handleDataSourcePageDialogTimeout = async (processAlgorithmReq) => {
           rawData.event = parsedActiveRequestAttestation.event;
         }
         rawData = await addSDKParamsToReportParamsFn(rawData);
-        eventReportFn(rawData);
+        timeoutReportRawData = rawData;
       }
     }
   } else {
@@ -1016,9 +1591,10 @@ const handleDataSourcePageDialogTimeout = async (processAlgorithmReq) => {
         activeRequestAttestation
       );
       if (
+        parsedActiveRequestAttestation.requestid === timeoutRequestid &&
         !reportRequestIds.includes(parsedActiveRequestAttestation.requestid)
       ) {
-        reportRequestIds.push(parsedActiveRequestAttestation.requestid);
+        pendingReportRequestid = parsedActiveRequestAttestation.requestid;
         rawData = {
           source: parsedActiveRequestAttestation.source,
           schemaType: parsedActiveRequestAttestation.schemaType,
@@ -1030,19 +1606,114 @@ const handleDataSourcePageDialogTimeout = async (processAlgorithmReq) => {
         if (parsedActiveRequestAttestation.event) {
           rawData.event = parsedActiveRequestAttestation.event;
         }
-        eventReportFn(rawData);
+        timeoutReportRawData = rawData;
       }
     }
+  }
+  if (
+    Object.keys(rawData).length === 0 &&
+    timeoutRequestid &&
+    !reportRequestIds.includes(timeoutRequestid) &&
+    attestationReportContext?.requestid === timeoutRequestid
+  ) {
+    rawData = {
+      source: attestationReportContext.source,
+      schemaType: attestationReportContext.schemaType,
+      sigFormat: attestationReportContext.sigFormat,
+      event:
+        attestationReportContext.event ||
+        attestationReportContext.attestOrigin,
+      attestOrigin: attestationReportContext.attestOrigin,
+      templateId: attestationReportContext.templateId,
+      address: attestationReportContext.address,
+      requestid: timeoutRequestid,
+      ...baseRawData,
+    };
+    rawData = await addSDKParamsToReportParamsFn(rawData);
+    pendingReportRequestid = timeoutRequestid;
+    timeoutReportRawData = rawData;
+  }
+
+  let reportEntry = null;
+  if (timeoutReportRawData) {
+    const boundAlgorithmResult =
+      attestationReportContext?.requestid === timeoutRequestid
+        ? attestationReportContext.getAttestationResultRes
+        : getAttestationResultRes;
+    if (beginAttest === '1') {
+      timeoutReportRawData.getAttestationResultRes = boundAlgorithmResult;
+    }
+    if (!algorithmResultAlreadyReported(boundAlgorithmResult)) {
+      reportEntry = await buildPageDecodeReportEntry(timeoutReportRawData);
+    }
+  }
+
+  if (timeoutRequestid) {
+    let transition = await transitionPageDecodeSessionState({
+      requestid: timeoutRequestid,
+      phase: PAGE_DECODE_PHASE.TERMINAL,
+      terminalResult: timeoutTerminalResult,
+      reportEntry,
+    });
+    if (!transition.applied && !transition.session) {
+      transition = await transitionPageDecodeSessionState({
+        requestid: timeoutRequestid,
+        phase: PAGE_DECODE_PHASE.TERMINAL,
+        terminalResult: timeoutTerminalResult,
+        replace: true,
+        createdAt: 0,
+        reportEntry,
+      });
+    }
+    if (!transition.applied) {
+      authoritativeState =
+        await getAuthoritativePageDecodeState(timeoutRequestid);
+      return { accepted: false, ...authoritativeState };
+    }
+  }
+  terminalResult = timeoutTerminalResult;
+
+  if (pendingReportRequestid) {
+    reportRequestIds.push(pendingReportRequestid);
   }
 
   processAlgorithmReq({
     reqMethodName: 'stop',
   });
-  errorFn({
-    title: 'Request Timed Out',
-    desc: 'The process did not respond within 2 minutes. Please try again later.',
-    code: '00014',
+  const completionTasks = [
+    {
+      name: 'SDK notification',
+      promise: errorFn({
+        title: 'Request Timed Out',
+        desc: 'The process did not respond within 2 minutes. Please try again later.',
+        code: '00014',
+      }),
+    },
+  ];
+  if (reportEntry) {
+    completionTasks.push({
+      name: 'event report',
+      promise: deliverPageDecodeReport(reportEntry, false),
+    });
+  }
+  const completionResults = await Promise.allSettled(
+    completionTasks.map(({ promise }) => promise)
+  );
+  completionResults.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      console.log(
+        `pageDecode timeout ${completionTasks[index].name} failed`,
+        result.reason
+      );
+    }
   });
+  authoritativeState =
+    await getAuthoritativePageDecodeState(timeoutRequestid);
+  return {
+    accepted: true,
+    ...authoritativeState,
+    terminalResult: timeoutTerminalResult,
+  };
 };
 
 // inject-dynamic
@@ -1057,7 +1728,41 @@ export const pageDecodeMsgListener = async (
 ) => {
   const { name, params, operation } = request;
   console.log('pageDecodeMsgListener');
+  if (name === 'getWebRequestReadyStatus') {
+    return getAuthoritativePageDecodeState(params?.requestid);
+  }
+  const resolveInterceptionFailure = async (checkInterceptionFailure) => {
+    const requestid = params?.requestid;
+    const result = await checkInterceptionFailure(requestid);
+    if (result?.captureInterrupted) {
+      return handleDataSourcePageDialogTimeout(processAlgorithmReq, requestid);
+    }
+    return result;
+  };
   if (name === 'init') {
+    retryPendingPageDecodeReports().catch((error) => {
+      console.log('pageDecode init report retry failed', error);
+    });
+    const initTargetCount =
+      params?.datasourceTemplate?.requests?.filter(
+        (item) => item.name !== 'first'
+      ).length || 0;
+    if (params?.requestid) {
+      const initResult = await initializePageDecodeSession(params.requestid, {
+        startedAt: params?.kaitoStartedAt,
+        targetCount: initTargetCount,
+      });
+      if (initResult?.stale) {
+        return { accepted: false, staleInit: true };
+      }
+      if (initResult?.duplicate) {
+        return {
+          accepted: true,
+          duplicateInit: true,
+          session: initResult.session,
+        };
+      }
+    }
     terminalResult = null;
     activeTemplate = {};
     activeTemplate = {
@@ -1065,6 +1770,9 @@ export const pageDecodeMsgListener = async (
       dataSource: params?.dataSource || params?.dataSourceId,
     };
     resetVarsFn();
+    if (!params?.requestid) {
+      await initializePageDecodeSession(params?.requestid);
+    }
     const targetCount =
       activeTemplate?.datasourceTemplate?.requests?.filter(
         (item) => item.name !== 'first'
@@ -1075,6 +1783,11 @@ export const pageDecodeMsgListener = async (
       kaitoRequestId: params?.kaitoRequestId,
       templateId: params?.attTemplateID || params?.id,
       attConditions: params?.attConditions,
+      source: params?.source || params?.dataSource || params?.dataSourceId,
+      schemaType: params?.schemaType,
+      sigFormat: params?.sigFormat,
+      event: params?.event,
+      attestOrigin: params?.attestOrigin,
       targetCount,
     });
     await chrome.storage.local.set({
@@ -1093,10 +1806,15 @@ export const pageDecodeMsgListener = async (
       jumpTo,
       datasourceTemplate: { requests },
     } = activeTemplate;
+    const requestidForCapture = activeTemplate?.requestid;
 
     const checkSDKTargetRequestFn = async (requestId, templateRequestUrl) => {
-      // activeTemplate can switch while a replay request is in flight.
-      const replayRequestid = activeTemplate?.requestid;
+      // activeTemplate can switch while a replay request is in flight, so bind the
+      // diagnostic writes to this listener's request snapshot (taken at registration)
+      // rather than re-reading activeTemplate: a stale callback that resumes after a
+      // new init would otherwise attribute its writes to the new request and the
+      // stepProgress requestid guard would accept them into the wrong context.
+      const replayRequestid = requestidForCapture;
       const {
         datasourceTemplate: { requests, responses },
         additionParamsObj,
@@ -1437,6 +2155,7 @@ export const pageDecodeMsgListener = async (
                   activeTemplate.attestationType,
                   notMetCode
                 );
+                netMetMsg.params.requestid = activeTemplate.requestid;
                 handleEnd(netMetMsg);
                 sendMsgToSdk({
                   type: 'padoZKAttestationJSSDK',
@@ -1566,6 +2285,10 @@ export const pageDecodeMsgListener = async (
       }
     };
 	    const checkWebRequestIsReadyFn = async () => {
+	      const requestidAtCheck = activeTemplate?.requestid;
+	      const isCurrentReadinessCheck = () =>
+	        !requestidAtCheck ||
+	        activeTemplate?.requestid === requestidAtCheck;
 	      const checkReadyStatusFn = async () => {
 	        let {
           dataSource,
@@ -1692,7 +2415,7 @@ export const pageDecodeMsgListener = async (
             completed: captureNum,
             total: interceptorRequests.length,
             targets: capturedTargetFailures,
-            requestid: activeTemplate?.requestid,
+            requestid: requestidAtCheck,
           });
 
 	          let fl = false;
@@ -1745,6 +2468,9 @@ export const pageDecodeMsgListener = async (
 	            readyBeforeSpecialCase: fl,
 	          });
 	          if (fl) {
+            if (!isCurrentReadinessCheck()) {
+              return false;
+            }
             if (dataSource === 'chatgpt') {
               // Two-stage serialization: wait for preAlgorithmFn's offline
               // pre-generation to reach RUNNING_PAUSE (preAlgorithmStatus==='1')
@@ -1762,7 +2488,7 @@ export const pageDecodeMsgListener = async (
                 preAlgorithmStatus === '1';
             } else {
               if (!formatAlgorithmParams) {
-                await formatAlgorithmParamsFn();
+                await formatAlgorithmParamsFn(requestidAtCheck);
               }
             }
 	          }
@@ -1796,7 +2522,7 @@ export const pageDecodeMsgListener = async (
               completed: capturedCount,
               total: interceptorRequests.length,
               targets: capturedTargetFailures,
-              requestid: activeTemplate?.requestid,
+              requestid: requestidAtCheck,
             });
 	          await writeBinanceReadinessDebug({
 	            captured: capturedCount,
@@ -1807,26 +2533,86 @@ export const pageDecodeMsgListener = async (
 	          return false;
 	        }
 	      };
-      isReadyRequest = await checkReadyStatusFn();
-      if (isReadyRequest) {
+      const nextIsReadyRequest = await checkReadyStatusFn();
+      if (!isCurrentReadinessCheck()) {
+        return;
+      }
+      isReadyRequest = nextIsReadyRequest;
+      if (nextIsReadyRequest) {
+        const readyTransition = await transitionPageDecodeSessionState({
+          requestid: requestidAtCheck,
+          phase: PAGE_DECODE_PHASE.READY,
+        });
+        if (
+          requestidAtCheck &&
+          (activeTemplate?.requestid !== requestidAtCheck ||
+            readyTransition.session?.requestid !== requestidAtCheck ||
+            readyTransition.session?.phase === PAGE_DECODE_PHASE.TERMINAL)
+        ) {
+          return;
+        }
+        // Readiness fired for this request: latch the capture checkpoint complete so a later
+        // interceptionFail (e.g. after a worker restart) is recognised as spurious, not a false 00013.
+        await markPageDecodeCaptureReady(requestidAtCheck);
+        // The latch awaits the checkpoint queue; during it the active request can be replaced by a newer
+        // init, OR this same request can go terminal on the session queue. Re-read the authoritative
+        // session and stop unless it is still this request and not terminal, so we never announce
+        // readiness or start attestation for a request that was replaced or cancelled mid-latch.
+        const { [PAGE_DECODE_SESSION_KEY]: latchedSession } =
+          await chrome.storage.local.get([PAGE_DECODE_SESSION_KEY]);
+        if (
+          !isCurrentReadinessCheck() ||
+          latchedSession?.requestid !== requestidAtCheck ||
+          latchedSession?.phase === PAGE_DECODE_PHASE.TERMINAL
+        ) {
+          return;
+        }
         console.log('all web requests are captured', requestsMap);
         sendMsgToDataSourcePage({
           type: 'pageDecode',
           name: 'webRequestIsReady',
           params: {
-            isReady: isReadyRequest,
+            isReady: nextIsReadyRequest,
+            requestid: requestidAtCheck,
           },
         });
         const { kaitoPrimusDisallowTabCreate } = await chrome.storage.local.get(
           ['kaitoPrimusDisallowTabCreate']
         );
-        if (kaitoPrimusDisallowTabCreate && activeTemplate.sdkVersion) {
+        if (
+          kaitoPrimusDisallowTabCreate &&
+          activeTemplate.sdkVersion &&
+          isCurrentReadinessCheck()
+        ) {
           await startPageDecodeAttestationFn();
         }
       }
     };
 
-    const formatAlgorithmParamsFn = async () => {
+    const handleInterceptionFailAfterFinalReadiness = async (requestid) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const revisionBeforeCheck = captureActivityRevision;
+        try {
+          await checkWebRequestIsReadyFn();
+        } catch (error) {
+          console.log('final readiness check before 00013 failed', error);
+        }
+        if (captureActivityRevision !== revisionBeforeCheck) {
+          continue;
+        }
+        const result = await handle00013(requestid, revisionBeforeCheck);
+        if (!result?.retryReadiness) {
+          return result;
+        }
+      }
+      const authoritativeState =
+        await getAuthoritativePageDecodeState(requestid);
+      return { accepted: false, ...authoritativeState };
+    };
+
+    const formatAlgorithmParamsFn = async (
+      expectedRequestid = activeTemplate?.requestid
+    ) => {
       let {
         dataSource,
         schemaType,
@@ -2172,6 +2958,12 @@ export const pageDecodeMsgListener = async (
           aligorithmParams.requests[2].url.replace('limit=5', 'limit=100');
       }
 
+      if (
+        expectedRequestid &&
+        activeTemplate?.requestid !== expectedRequestid
+      ) {
+        return null;
+      }
       formatAlgorithmParams = aligorithmParams;
       await chrome.storage.local.set({
         kaitoFormatAlgorithmParamsDebug:
@@ -2184,74 +2976,122 @@ export const pageDecodeMsgListener = async (
         form,
         activeTemplate
       );
+      return aligorithmParams;
     };
 
     const startPageDecodeAttestationFn = async () => {
       if (hasStartedPageDecodeAttestation) {
         return;
       }
-      if (!formatAlgorithmParams) {
-        await formatAlgorithmParamsFn();
-      }
-      hasStartedPageDecodeAttestation = true;
-      await chrome.storage.local.set({
-        beginAttest: '1',
-      });
-      let aligorithmParams = Object.assign(
-        { isUserClick: 'true', kaitoStartedAt: Date.now() },
-        formatAlgorithmParams
-      );
-      await chrome.storage.local.set({
-        activeRequestAttestation: JSON.stringify(aligorithmParams),
-      });
-      try {
-      await chrome.storage.local.set({
-        kaitoLastAlgorithmParamsDebug:
-          redactAlgorithmParamsForKaitoDebug(aligorithmParams),
-        kaitoPrimusDebug: {
-          source: aligorithmParams.source,
-          requestCount: aligorithmParams.requests?.length,
-          requests: aligorithmParams.requests?.map((request) => ({
-            name: request.name,
-            url: request.url,
-            method: request.method,
-            hasHeaders: !!request.headers,
-            headerKeys: Object.keys(request.headers || {}),
-            hasCookie: !!request.headers?.Cookie || !!request.headers?.cookie,
-            hasAuthorization:
-              !!request.headers?.Authorization || !!request.headers?.authorization,
-            targetRequestId: request.targetRequestId,
-          })),
-          requestsMap: redactRequestsMapForKaitoDebug(),
-        },
-        });
-      } catch (error) {
-        await chrome.storage.local.set({
-          kaitoPrimusDebugWriteError: error?.message || String(error),
-        });
-      }
-      console.log('pageDecode-algorithmParams', aligorithmParams);
+      const singleFlightKey = activeTemplate?.requestid || 'legacy';
+      return startPageDecodeAttestationSingleFlight.run(
+        singleFlightKey,
+        async () => {
+          if (hasStartedPageDecodeAttestation) {
+            return;
+          }
+          const requestidAtStart = activeTemplate?.requestid;
+          if (!formatAlgorithmParams) {
+            await formatAlgorithmParamsFn(requestidAtStart);
+          }
+          if (
+            requestidAtStart &&
+            activeTemplate?.requestid !== requestidAtStart
+          ) {
+            return;
+          }
+          let aligorithmParams = Object.assign(
+            { isUserClick: 'true', kaitoStartedAt: Date.now() },
+            formatAlgorithmParams
+          );
+          const startStorageEntries = {
+            beginAttest: '1',
+            activeRequestAttestation: JSON.stringify(aligorithmParams),
+          };
+          const startTransition = requestidAtStart
+            ? await transitionPageDecodeSessionState({
+                requestid: requestidAtStart,
+                phase: PAGE_DECODE_PHASE.ATTESTING,
+                storageEntries: startStorageEntries,
+              })
+            : await chrome.storage.local
+                .set(startStorageEntries)
+                .then(() => ({
+                  applied: true,
+                  session: { phase: PAGE_DECODE_PHASE.ATTESTING },
+                }));
+          if (
+            requestidAtStart &&
+            (activeTemplate?.requestid !== requestidAtStart ||
+              startTransition.session?.requestid !== requestidAtStart ||
+              startTransition.session?.phase !==
+                PAGE_DECODE_PHASE.ATTESTING)
+          ) {
+            return;
+          }
+          if (!startTransition.applied) {
+            hasStartedPageDecodeAttestation = true;
+            return;
+          }
+          hasStartedPageDecodeAttestation = true;
+          try {
+            await chrome.storage.local.set({
+              kaitoLastAlgorithmParamsDebug:
+                redactAlgorithmParamsForKaitoDebug(aligorithmParams),
+              kaitoPrimusDebug: {
+                source: aligorithmParams.source,
+                requestCount: aligorithmParams.requests?.length,
+                requests: aligorithmParams.requests?.map((request) => ({
+                  name: request.name,
+                  url: request.url,
+                  method: request.method,
+                  hasHeaders: !!request.headers,
+                  headerKeys: Object.keys(request.headers || {}),
+                  hasCookie:
+                    !!request.headers?.Cookie || !!request.headers?.cookie,
+                  hasAuthorization:
+                    !!request.headers?.Authorization ||
+                    !!request.headers?.authorization,
+                  targetRequestId: request.targetRequestId,
+                })),
+                requestsMap: redactRequestsMapForKaitoDebug(),
+              },
+            });
+          } catch (error) {
+            await chrome.storage.local.set({
+              kaitoPrimusDebugWriteError: error?.message || String(error),
+            });
+          }
+          console.log('pageDecode-algorithmParams', aligorithmParams);
 
-      var eventInfo = {
-        eventType: 'ATTESTATION_START_PAGEDECODE',
-        rawData: {
-          source: aligorithmParams.source,
-          schemaType: aligorithmParams.schemaType,
-          sigFormat: aligorithmParams.sigFormat,
-          attestationId: aligorithmParams.requestid,
-          event: aligorithmParams.event,
-          address: aligorithmParams?.user?.address,
-          requestid: aligorithmParams.requestid,
-          order: '3',
-        },
-      };
-      eventInfo.rawData = await addSDKParamsToReportParamsFn(eventInfo.rawData);
-      eventReport(eventInfo);
-      chrome.runtime.sendMessage({
-        type: 'algorithm',
-        method: 'getAttestation',
-        params: JSON.parse(JSON.stringify(aligorithmParams)),
-      });
+          try {
+            var eventInfo = {
+              eventType: 'ATTESTATION_START_PAGEDECODE',
+              rawData: {
+                source: aligorithmParams.source,
+                schemaType: aligorithmParams.schemaType,
+                sigFormat: aligorithmParams.sigFormat,
+                attestationId: aligorithmParams.requestid,
+                event: aligorithmParams.event,
+                address: aligorithmParams?.user?.address,
+                requestid: aligorithmParams.requestid,
+                order: '3',
+              },
+            };
+            eventInfo.rawData = await addSDKParamsToReportParamsFn(
+              eventInfo.rawData
+            );
+            eventReport(eventInfo);
+          } catch (error) {
+            console.log('report pageDecode attestation start error', error);
+          }
+          chrome.runtime.sendMessage({
+            type: 'algorithm',
+            method: 'getAttestation',
+            params: JSON.parse(JSON.stringify(aligorithmParams)),
+          });
+        }
+      );
     };
 
     const preAlgorithmFn = async () => {
@@ -2439,6 +3279,7 @@ export const pageDecodeMsgListener = async (
           }
         }
         let templateRequestUrl = '';
+        let templateRequestKey = '';
 
         if (attTemplateID === lumaAccountTemplateId) {
           const checkRes = checkIsRequiredUrl({
@@ -2488,6 +3329,9 @@ export const pageDecodeMsgListener = async (
           });
           if (checkRes) {
             templateRequestUrl = r.url;
+            templateRequestKey = `${r.name || ''}:${
+              r.method || method || ''
+            }:${r.url}`;
           }
 
           return checkRes;
@@ -2507,6 +3351,9 @@ export const pageDecodeMsgListener = async (
           if (forcedRequest) {
             isTarget = true;
             templateRequestUrl = forcedRequest.url;
+            templateRequestKey = `${forcedRequest.name || ''}:${
+              forcedRequest.method || method || ''
+            }:${forcedRequest.url}`;
           }
         }
         // console.log(
@@ -2549,10 +3396,16 @@ export const pageDecodeMsgListener = async (
           if (addQueryStr) {
             newCapturedInfo.queryString = addQueryStr;
           }
+          const captureCheckpointPromise = recordExternalCaptureActivity(
+            requestidForCapture,
+            'requestHeaders',
+            templateRequestKey || templateRequestUrl || currRequestUrl
+          );
           const newCurrRequestObj = storeRequestsMap(
             requestId,
             newCapturedInfo
           );
+          await captureCheckpointPromise;
           if (
             needQueryDetail &&
             formatUrlKey.startsWith(
@@ -2631,16 +3484,26 @@ export const pageDecodeMsgListener = async (
               //   `targeturl:${subDetails.url}, method:${subDetails.method} Request Body: ${bodyText}`
               // );
 
+              const captureCheckpointPromise = recordExternalCaptureActivity(
+                requestidForCapture,
+                'requestBody'
+              );
               storeRequestsMap(requestId, {
                 body: JSON.parse(bodyText),
               });
+              await captureCheckpointPromise;
             }
           }
           if (requestBody && requestBody.formData) {
-            await storeRequestsMap(requestId, {
+            const captureCheckpointPromise = recordExternalCaptureActivity(
+              requestidForCapture,
+              'requestBody'
+            );
+            storeRequestsMap(requestId, {
               body: requestBody.formData,
               isFormData: true,
             });
+            await captureCheckpointPromise;
           }
         }
       };
@@ -2668,6 +3531,10 @@ export const pageDecodeMsgListener = async (
             // real target; ignore bare 401s / unrelated completions.
             return;
           }
+          await recordExternalCaptureActivity(
+            requestidForCapture,
+            'requestCompleted'
+          );
           RequestsHasCompleted = true;
           console.log('onCompletedFn', dataSource, details);
           const interceptorRequests = requests.filter((r) => r.name !== 'first');
@@ -3137,6 +4004,17 @@ export const pageDecodeMsgListener = async (
 
       chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
         if (tabId === dataSourcePageTabId) {
+          const removedRequestid = activeTemplate?.requestid;
+          if (removedRequestid) {
+            await transitionPageDecodeSessionState({
+              requestid: removedRequestid,
+              phase: PAGE_DECODE_PHASE.TERMINAL,
+              terminalResult: {
+                result: 'cancel',
+                requestid: removedRequestid,
+              },
+            });
+          }
           chrome.runtime.sendMessage({
             type: 'pageDecode',
             // name: 'abortAttest',
@@ -3162,16 +4040,9 @@ export const pageDecodeMsgListener = async (
       await hydrateBinanceCachedRequestsFn();
       await checkWebRequestIsReadyFn();
     }
-    if (name === 'getWebRequestReadyStatus') {
-      sendResponse({
-        isReady: isReadyRequest,
-        terminalResult,
-      });
-      return;
-    }
     if (name === 'initCompleted') {
       console.log('content_scripts-bg-decode receive:initCompleted');
-      sendResponse({
+      const response = {
         name: 'append',
         params: {
           ...activeTemplate,
@@ -3183,10 +4054,18 @@ export const pageDecodeMsgListener = async (
         dataSourcePageTabId: dataSourcePageTabId,
         isReady: isReadyRequest,
         operation: operationType,
-      });
+      };
       checkWebRequestIsReadyFn();
+      return response;
     }
     if (name === 'start') {
+      if (
+        params?.requestid &&
+        activeTemplate?.requestid &&
+        params.requestid !== activeTemplate.requestid
+      ) {
+        return;
+      }
       await startPageDecodeAttestationFn();
       // if (!activeTemplate.sdkVersion) {
       //   const { constructorF } = DATASOURCEMAP[dataSource];
@@ -3203,45 +4082,167 @@ export const pageDecodeMsgListener = async (
     }
 
     if (name === 'close' || name === 'cancel') {
-      chandleClose(params, processAlgorithmReq);
+      return chandleClose(params, processAlgorithmReq);
     }
     if (name === 'end') {
-      handleEnd(request);
+      return handleEnd(request);
     }
     if (name === 'interceptionFail') {
-      handle00013();
+      return resolveInterceptionFailure(handleInterceptionFailAfterFinalReadiness);
     }
     if (name === 'dataSourcePageDialogTimeout') {
-      handleDataSourcePageDialogTimeout(processAlgorithmReq);
+      return handleDataSourcePageDialogTimeout(
+        processAlgorithmReq,
+        params?.requestid
+      );
     }
   } else {
     if (name === 'close' || name === 'cancel') {
-      chandleClose(params, processAlgorithmReq);
+      return chandleClose(params, processAlgorithmReq);
     }
     if (name === 'interceptionFail') {
-      handle00013();
+      return resolveInterceptionFailure(handle00013);
     }
     if (name === 'dataSourcePageDialogTimeout') {
-      handleDataSourcePageDialogTimeout(processAlgorithmReq);
+      return handleDataSourcePageDialogTimeout(
+        processAlgorithmReq,
+        params?.requestid
+      );
     }
     if (name === 'end') {
-      handleEnd(request);
+      return handleEnd(request);
     }
   }
 };
 
-const handleEnd = (request) => {
-  terminalResult = request?.params ? { ...request.params } : null;
+const handleEnd = async (request) => {
+  let requestid = request?.params?.requestid;
+  if (!requestid) {
+    const state = await getAuthoritativePageDecodeState();
+    if (state.requestid) {
+      return state.terminalResult;
+    }
+    requestid = activeTemplate?.requestid;
+  }
+  if (!requestid) {
+    const state = await getAuthoritativePageDecodeState();
+    requestid = state.requestid;
+  }
+  if (request?.params?.requestid) {
+    const state = await getAuthoritativePageDecodeState(requestid);
+    if (!state.isCurrentRequest) {
+      return state.terminalResult;
+    }
+  }
+  const requestedTerminalResult = request?.params
+    ? { ...request.params, requestid }
+    : null;
+  let persistedTerminalResult = requestedTerminalResult;
+  if (requestid && requestedTerminalResult) {
+    let transition = await transitionPageDecodeSessionState({
+      requestid,
+      phase: PAGE_DECODE_PHASE.TERMINAL,
+      terminalResult: requestedTerminalResult,
+    });
+    if (!transition.applied && !transition.session) {
+      transition = await transitionPageDecodeSessionState({
+        requestid,
+        phase: PAGE_DECODE_PHASE.TERMINAL,
+        terminalResult: requestedTerminalResult,
+        replace: true,
+        createdAt: 0,
+      });
+    }
+    if (
+      !pageDecodeSessionBelongsToRequest({
+        requestid,
+        sessionRequestid: transition.session?.requestid,
+        activeTemplateRequestid: activeTemplate?.requestid,
+      })
+    ) {
+      return transition.session?.terminalResult;
+    }
+    persistedTerminalResult =
+      transition.session?.terminalResult || requestedTerminalResult;
+  }
+  if (requestid) {
+    const endState = await getAuthoritativePageDecodeState(requestid);
+    if (
+      !pageDecodeSessionBelongsToRequest({
+        requestid,
+        sessionRequestid: endState.requestid,
+        activeTemplateRequestid: activeTemplate?.requestid,
+      })
+    ) {
+      return endState.terminalResult;
+    }
+  }
+  terminalResult = persistedTerminalResult;
   if (dataSourcePageTabId) {
-    sendMsgToDataSourcePage(request);
+    await sendMsgToDataSourcePage({
+      ...request,
+      params: persistedTerminalResult,
+    });
+    if (requestid) {
+      const cleanupState = await getAuthoritativePageDecodeState(requestid);
+      if (
+        !pageDecodeSessionBelongsToRequest({
+          requestid,
+          sessionRequestid: cleanupState.requestid,
+          activeTemplateRequestid: activeTemplate?.requestid,
+        })
+      ) {
+        return cleanupState.terminalResult;
+      }
+    }
     chrome.webRequest.onBeforeSendHeaders.removeListener(onBeforeSendHeadersFn);
     chrome.webRequest.onBeforeRequest.removeListener(onBeforeRequestFn);
     chrome.webRequest.onCompleted.removeListener(onCompletedFn);
     resetVarsFn();
   }
+  return persistedTerminalResult;
 };
 const chandleClose = async (params, processAlgorithmReq) => {
-  terminalResult = null;
+  if (!params?.requestid) {
+    const state = await getAuthoritativePageDecodeState();
+    if (state.requestid) {
+      return { accepted: false, ...state };
+    }
+  }
+  if (params?.requestid) {
+    const state = await getAuthoritativePageDecodeState(params.requestid);
+    if (!state.isCurrentRequest) {
+      return { accepted: false, ...state };
+    }
+  }
+  const closeRequestid =
+    params?.requestid ||
+    activeTemplate?.requestid ||
+    (await getAuthoritativePageDecodeState()).requestid;
+  if (closeRequestid) {
+    const closeTerminalResult = {
+      result: 'cancel',
+      requestid: closeRequestid,
+    };
+    let transition = await transitionPageDecodeSessionState({
+      requestid: closeRequestid,
+      phase: PAGE_DECODE_PHASE.TERMINAL,
+      terminalResult: closeTerminalResult,
+    });
+    if (!transition.applied && !transition.session) {
+      transition = await transitionPageDecodeSessionState({
+        requestid: closeRequestid,
+        phase: PAGE_DECODE_PHASE.TERMINAL,
+        terminalResult: closeTerminalResult,
+        replace: true,
+        createdAt: 0,
+      });
+    }
+    terminalResult =
+      transition.session?.terminalResult || closeTerminalResult;
+  } else {
+    terminalResult = null;
+  }
   console.log('pageDecode-close');
   const deleteTabId = params?.tabId || dataSourcePageTabId;
   console.log('pageDecode-close-tabId', params?.tabId, dataSourcePageTabId);
@@ -3249,7 +4250,7 @@ const chandleClose = async (params, processAlgorithmReq) => {
     try {
       await chrome.tabs.remove(deleteTabId);
     } catch (e) {
-      console.log('chrome.tabs.remove error:', error);
+      console.log('chrome.tabs.remove error:', e);
     }
   }
   console.log('pageDecode-close-currExtentionId', currExtentionId);
@@ -3265,5 +4266,5 @@ const chandleClose = async (params, processAlgorithmReq) => {
 
   resetVarsFn();
   handlerForSdk(processAlgorithmReq, 'cancel');
-  await clearAttestationReportContext();
+  await clearAttestationReportContext(closeRequestid);
 };
