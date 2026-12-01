@@ -5,6 +5,19 @@ import { regenerateAttest } from './padoZKAttestationJSSDK/utils';
 import { padoExtensionVersion } from '@/config/constants';
 import { addSDKParamsToReportParamsFn } from './utils/reportEvent.js';
 import { getErrorMsgTitleFn } from './utils/handleError.js';
+import {
+  hasDetachedAttestation,
+  shouldIgnoreAlgorithmReply,
+  recordDetachedOutcome,
+} from './pageDecode/detachedAttestation.js';
+
+const notifyDappTab = async (dappTabId, message, sourceRequestid) => {
+  const detached = await hasDetachedAttestation();
+  await recordDetachedOutcome(message, sourceRequestid);
+  if (!detached) {
+    chrome.tabs.sendMessage(dappTabId, message);
+  }
+};
 
 export const algorithmMsgListener = async (
   message,
@@ -93,6 +106,9 @@ export const algorithmMsgListener = async (
       });
     }
     if (resMethodName === 'getAttestation') {
+      if (await shouldIgnoreAlgorithmReply(message.requestid)) {
+        return;
+      }
       const { retcode, isUserClick } = JSON.parse(message.res);
       if (isUserClick === 'true' || padoZKAttestationJSSDKBeginAttest) {
         let msgObj = {};
@@ -117,6 +133,23 @@ export const algorithmMsgListener = async (
             sourcePageTip: errorMsgTitle,
           };
           // algorithm is not initialized
+          await recordDetachedOutcome(
+            {
+              type: 'padoZKAttestationJSSDK',
+              name: 'getAttestationRes',
+              params: {
+                result: false,
+                errorData: {
+                  title: msgObj.title,
+                  desc: msgObj.desc,
+                  code: retcode === '2' ? '00001' : '00000',
+                  data: message.res,
+                },
+              },
+            },
+            message.requestid,
+            { final: true }
+          );
           pageDecodeMsgListener(
             {
               name: 'end',
@@ -170,14 +203,21 @@ export const algorithmMsgListener = async (
           console.error('Failed to get tab info：', error);
         }
         // }
-        chrome.tabs.sendMessage(dappTabId, {
-          type: 'padoZKAttestationJSSDK',
-          name: 'getAttestationRes',
-          params: resParams,
-        });
+        notifyDappTab(
+          dappTabId,
+          {
+            type: 'padoZKAttestationJSSDK',
+            name: 'getAttestationRes',
+            params: resParams,
+          },
+          message.requestid
+        );
       }
     }
     if (resMethodName === 'getAttestationResult') {
+      if (await shouldIgnoreAlgorithmReply(message.requestid)) {
+        return;
+      }
       let attestTipMap = {};
       if (
         configMap &&
@@ -203,6 +243,7 @@ export const algorithmMsgListener = async (
         const parsedActiveRequestAttestation = activeRequestAttestation
           ? JSON.parse(activeRequestAttestation)
           : {};
+        const resultRequestid = message.requestid || content?.requestid;
         let errorMsgTitle = await getErrorMsgTitleFn();
         var eventInfo = {
           eventType: 'ATTESTATION_GENERATE',
@@ -219,6 +260,18 @@ export const algorithmMsgListener = async (
 
         if (retcode === '0') {
           const sucFn = async (resData) => {
+            await recordDetachedOutcome(
+              {
+                type: 'padoZKAttestationJSSDK',
+                name: 'startAttestationRes',
+                params: {
+                  result: true,
+                  data: resData,
+                },
+              },
+              resultRequestid,
+              { final: true }
+            );
             pageDecodeMsgListener(
               {
                 name: 'end',
@@ -241,14 +294,18 @@ export const algorithmMsgListener = async (
               'padoZKAttestationJSSDKXFollowerCount',
               'activeRequestAttestation',
             ]);
-            chrome.tabs.sendMessage(dappTabId, {
-              type: 'padoZKAttestationJSSDK',
-              name: 'startAttestationRes',
-              params: {
-                result: true,
-                data: resData,
+            notifyDappTab(
+              dappTabId,
+              {
+                type: 'padoZKAttestationJSSDK',
+                name: 'startAttestationRes',
+                params: {
+                  result: true,
+                  data: resData,
+                },
               },
-            });
+              resultRequestid
+            );
           };
           if (
             content.balanceGreaterThanBaseValue === 'true' &&
@@ -434,6 +491,22 @@ export const algorithmMsgListener = async (
                 });
               }
             }
+            await recordDetachedOutcome(
+              {
+                type: 'padoZKAttestationJSSDK',
+                name: 'startAttestationRes',
+                params: {
+                  result: false,
+                  errorData: {
+                    title: msgObj.title,
+                    desc: msgObj.desc,
+                    code: errorCode,
+                  },
+                },
+              },
+              resultRequestid,
+              { final: true }
+            );
             pageDecodeMsgListener(
               {
                 name: 'end',
@@ -465,11 +538,15 @@ export const algorithmMsgListener = async (
                 code: errorCode,
               };
             }
-            chrome.tabs.sendMessage(dappTabId, {
-              type: 'padoZKAttestationJSSDK',
-              name: 'startAttestationRes',
-              params: resParams,
-            });
+            notifyDappTab(
+              dappTabId,
+              {
+                type: 'padoZKAttestationJSSDK',
+                name: 'startAttestationRes',
+                params: resParams,
+              },
+              resultRequestid
+            );
 
             eventInfo.rawData = Object.assign(eventInfo.rawData, {
               status: 'FAILED',
@@ -534,6 +611,24 @@ export const algorithmMsgListener = async (
             address: parsedActiveRequestAttestation?.address,
           });
           eventReport(eventInfo);
+          await recordDetachedOutcome(
+            {
+              type: 'padoZKAttestationJSSDK',
+              name: 'startAttestationRes',
+              params: {
+                result: false,
+                errorData: {
+                  title: msgObj.title,
+                  desc: msgObj.desc,
+                  code: code,
+                  data: message.res,
+                },
+                reStartFlag: true,
+              },
+            },
+            resultRequestid,
+            { final: true }
+          );
           pageDecodeMsgListener(
             {
               name: 'end',
@@ -567,11 +662,15 @@ export const algorithmMsgListener = async (
             };
             resParams.reStartFlag = true;
           }
-          chrome.tabs.sendMessage(dappTabId, {
-            type: 'padoZKAttestationJSSDK',
-            name: 'startAttestationRes',
-            params: resParams,
-          });
+          notifyDappTab(
+            dappTabId,
+            {
+              type: 'padoZKAttestationJSSDK',
+              name: 'startAttestationRes',
+              params: resParams,
+            },
+            resultRequestid
+          );
         } else {
           chrome.storage.local.set({
             attestationLogInQuery: message.res,

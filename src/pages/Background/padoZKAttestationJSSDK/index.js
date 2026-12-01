@@ -5,6 +5,16 @@ import { queryTemplateById } from '@/services/api/devconsole';
 import { ALLVERIFICATIONCONTENTTYPEEMAP } from '@/config/attestation';
 import { updateAlgoUrl } from '@/config/envConstants';
 import { pageDecodeMsgListener } from '../pageDecode/index.js';
+import {
+  clearDetachedAttestation,
+  detachFromClosedTab,
+  hasDetachedAttestation,
+  hasLiveDetachedAttestation,
+  recordDetachedOutcome,
+  markCurrentAttestationRequest,
+  registerAlgorithmRequester,
+  registerAttestationRequest,
+} from '../pageDecode/detachedAttestation.js';
 import { attestBrevisFn } from './brevis';
 import { schemaNameFn, getAlgoApi } from './utils';
 
@@ -89,6 +99,11 @@ const getAttestation = async (attetstationRequestId) => {
   return curCredential;
 };
 
+const notifyStartResult = async (dappTabId, requestid, message) => {
+  await recordDetachedOutcome(message, requestid);
+  chrome.tabs.sendMessage(dappTabId, message);
+};
+
 export const padoZKAttestationJSSDKMsgListener = async (
   request,
   sender,
@@ -98,6 +113,22 @@ export const padoZKAttestationJSSDKMsgListener = async (
   processAlgorithmReq
 ) => {
   const { name, params } = request;
+  registerAlgorithmRequester(processAlgorithmReq);
+  if (name === 'initAttestation' && (await hasLiveDetachedAttestation())) {
+    chrome.tabs.sendMessage(sender.tab?.id, {
+      type: 'padoZKAttestationJSSDK',
+      name: 'initAttestationRes',
+      params: {
+        result: false,
+        errorData: {
+          title: '',
+          desc: 'An attestation process is currently being generated. Please try again later.',
+          code: '00003',
+        },
+      },
+    });
+    return;
+  }
 
   if (name === 'initAttestation') {
     await appendKaitoPadoTrace('background_receive_initAttestation', {
@@ -196,6 +227,21 @@ export const padoZKAttestationJSSDKMsgListener = async (
 
     console.log('333pado-bg-receive-initAttestation', dappTabId);
   }
+  if (name === 'startAttestation' && (await hasLiveDetachedAttestation())) {
+    chrome.tabs.sendMessage(sender.tab?.id, {
+      type: 'padoZKAttestationJSSDK',
+      name: 'startAttestationRes',
+      params: {
+        result: false,
+        errorData: {
+          title: '',
+          desc: 'An attestation process is currently being generated. Please try again later.',
+          code: '00003',
+        },
+      },
+    });
+    return;
+  }
   if (name === 'startAttestation') {
     await appendKaitoPadoTrace('background_receive_startAttestation', {
       tabId: sender.tab?.id || null,
@@ -232,7 +278,8 @@ export const padoZKAttestationJSSDKMsgListener = async (
         const lastActiveRequest = JSON.parse(lastActiveRequestAttestationStr);
         const startedAt = Number(lastActiveRequest?.kaitoStartedAt || 0);
         staleActiveRequest =
-          !startedAt || Date.now() - startedAt > 2 * 60 * 1000;
+          (!startedAt || Date.now() - startedAt > 2 * 60 * 1000) &&
+          !(await hasLiveDetachedAttestation());
       } catch (error) {
         staleActiveRequest = true;
       }
@@ -242,9 +289,11 @@ export const padoZKAttestationJSSDKMsgListener = async (
           'padoZKAttestationJSSDKBeginAttest',
         ]);
       } else {
-        await chrome.storage.local.remove([
-          'padoZKAttestationJSSDKBeginAttest',
-        ]);
+        if (!(await hasDetachedAttestation())) {
+          await chrome.storage.local.remove([
+            'padoZKAttestationJSSDKBeginAttest',
+          ]);
+        }
         const desc =
           'An attestation process is currently being generated. Please try again later.';
         let resParams = { result: false };
@@ -263,10 +312,13 @@ export const padoZKAttestationJSSDKMsgListener = async (
         return;
       }
     }
+    await clearDetachedAttestation();
     let activeWebProofTemplate = {};
     let activeAttestationParams = {};
     let chainName;
     const requestid = uuidv4();
+    await markCurrentAttestationRequest(requestid);
+    await registerAttestationRequest(requestid, params?.kaitoRequestId);
     const kaitoStartedAt = Date.now();
     sdkParams = params;
 
@@ -294,7 +346,7 @@ export const padoZKAttestationJSSDKMsgListener = async (
       };
       const { padoZKAttestationJSSDKDappTabId: dappTabId } =
         await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-      chrome.tabs.sendMessage(dappTabId, {
+      notifyStartResult(dappTabId, requestid, {
         type: 'padoZKAttestationJSSDK',
         name: 'getAttestationRes',
         params: resParams,
@@ -593,7 +645,7 @@ export const padoZKAttestationJSSDKMsgListener = async (
           };
           const { padoZKAttestationJSSDKDappTabId: dappTabId } =
             await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-          chrome.tabs.sendMessage(dappTabId, {
+          notifyStartResult(dappTabId, requestid, {
             type: 'padoZKAttestationJSSDK',
             name: 'getAttestationRes',
             params: resParams,
@@ -614,7 +666,7 @@ export const padoZKAttestationJSSDKMsgListener = async (
         };
         const { padoZKAttestationJSSDKDappTabId: dappTabId } =
           await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-        chrome.tabs.sendMessage(dappTabId, {
+        notifyStartResult(dappTabId, requestid, {
           type: 'padoZKAttestationJSSDK',
           name: 'getAttestationRes',
           params: resParams,
@@ -922,11 +974,19 @@ export const padoZKAttestationJSSDKMsgListener = async (
       };
       resParams.reStartFlag = true;
     }
-    chrome.tabs.sendMessage(dappTabId, {
+    const timeoutMessage = {
       type: 'padoZKAttestationJSSDK',
       name: 'startAttestationRes',
       params: resParams,
-    });
+    };
+    const detached = await hasDetachedAttestation();
+    await recordDetachedOutcome(
+      timeoutMessage,
+      activeAttestationParams?.requestid
+    );
+    if (!detached) {
+      chrome.tabs.sendMessage(dappTabId, timeoutMessage);
+    }
     const userAddress = activeAttestationParams?.ext?.appSignParameters
       ? JSON.parse(activeAttestationParams.ext.appSignParameters).userAddress
       : '';
@@ -1104,6 +1164,9 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
     const requestid = padoZKAttestationJSSDKAttestationPresetParams
       ? JSON.parse(padoZKAttestationJSSDKAttestationPresetParams).requestid
       : undefined;
+    if (await detachFromClosedTab()) {
+      return;
+    }
     pageDecodeMsgListener({
       type: 'pageDecode',
       name: 'cancel',

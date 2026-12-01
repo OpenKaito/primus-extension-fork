@@ -31,6 +31,12 @@ import { algorithmMsgListener } from './algorithm.js';
 import { devconsoleMsgListener } from './devconsole/index.js';
 import { listener as lumaMonadEventMsgListener } from './lumaMonadEvent/index.js';
 import { listener as xEventMsgListener } from './xEvent/index.js';
+import {
+  registerAlgorithmRequester,
+  resumeDetachedAttestation,
+} from './pageDecode/detachedAttestation.js';
+
+void resumeDetachedAttestation();
 const Web3EthAccounts = require('web3-eth-accounts');
 console.log('Background initialization');
 let fullscreenPort = null;
@@ -365,6 +371,7 @@ const processAlgorithmReq = async (message, port) => {
       break;
   }
 };
+registerAlgorithmRequester(processAlgorithmReq);
 
 const processpadoServiceReq = async (message, port) => {
   const { reqMethodName, params = {}, config = {} } = message;

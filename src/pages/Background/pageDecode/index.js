@@ -1,4 +1,11 @@
 import {
+  detachFromClosedTab,
+  hasDetachedAttestation,
+  shouldIgnoreAlgorithmReply,
+  recordDetachedOutcome,
+  registerAlgorithmRequester,
+} from './detachedAttestation.js';
+import {
   assembleAlgorithmParams,
   assembleAlgorithmParamsForSDK,
 } from '../exData';
@@ -192,10 +199,12 @@ const isChatGptTemplateTargetUrl = (url) => {
   });
 };
 
-const sendMsgToSdk = async (msg) => {
+const sendMsgToSdk = async (msg, sourceRequestid) => {
   const { padoZKAttestationJSSDKDappTabId: dappTabId } =
     await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-  if (dappTabId) {
+  const detached = await hasDetachedAttestation();
+  await recordDetachedOutcome(msg, sourceRequestid);
+  if (dappTabId && !detached) {
     sendMsgToTab(dappTabId, msg);
   }
 };
@@ -1034,7 +1043,11 @@ const hydrateMissingChatGptRequestsFromTrace = async (requests) => {
   }
   await chrome.storage.local.set({ kaitoChatGptHydrationDebug: hydrationDebug });
 };
-const handlerForSdk = async (processAlgorithmReq, operation) => {
+const handlerForSdk = async (
+  processAlgorithmReq,
+  operation,
+  sourceRequestid
+) => {
   const {
     padoZKAttestationJSSDKBeginAttest,
     padoZKAttestationJSSDKDappTabId: dappTabId,
@@ -1067,11 +1080,14 @@ const handlerForSdk = async (processAlgorithmReq, operation) => {
       resParams.reStartFlag = true;
     }
     try {
-      sendMsgToSdk({
-        type: 'padoZKAttestationJSSDK',
-        name: 'startAttestationRes',
-        params: resParams,
-      });
+      sendMsgToSdk(
+        {
+          type: 'padoZKAttestationJSSDK',
+          name: 'startAttestationRes',
+          params: resParams,
+        },
+        sourceRequestid
+      );
     } catch (error) {
       console.log('handlerForSdk error:', handlerForSdk);
     }
@@ -1482,7 +1498,7 @@ const handle00013 = async (requestid, expectedCaptureRevision) => {
         'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
       desc: 'Target data missing. Please check that the JSON path of the data in the response from the request URL matches your template.',
       code: '00013',
-    }),
+    }, undefined, requestid),
   });
   const completionResults = await Promise.allSettled(
     completionTasks.map(({ promise }) => promise)
@@ -1687,7 +1703,7 @@ const handleDataSourcePageDialogTimeout = async (
         title: 'Request Timed Out',
         desc: 'The process did not respond within 2 minutes. Please try again later.',
         code: '00014',
-      }),
+      }, undefined, timeoutRequestid),
     },
   ];
   if (reportEntry) {
@@ -2157,16 +2173,19 @@ export const pageDecodeMsgListener = async (
                 );
                 netMetMsg.params.requestid = activeTemplate.requestid;
                 handleEnd(netMetMsg);
-                sendMsgToSdk({
-                  type: 'padoZKAttestationJSSDK',
-                  name: 'startAttestationRes',
-                  params: {
-                    result: false,
-                    errorData: {
-                      code: notMetCode,
+                sendMsgToSdk(
+                  {
+                    type: 'padoZKAttestationJSSDK',
+                    name: 'startAttestationRes',
+                    params: {
+                      result: false,
+                      errorData: {
+                        code: notMetCode,
+                      },
                     },
                   },
-                });
+                  activeTemplate.requestid
+                );
               };
               if (
                 matchRequestUrlResult &&
@@ -3121,6 +3140,9 @@ export const pageDecodeMsgListener = async (
           resType === 'algorithm' &&
           ['getAttestation', 'getAttestationResult'].includes(resMethodName)
         ) {
+          if (await shouldIgnoreAlgorithmReply(message.requestid)) {
+            return;
+          }
           await chrome.storage.local.set({
             kaitoPreAlgorithmDebug: {
               at: Date.now(),
@@ -3150,7 +3172,7 @@ export const pageDecodeMsgListener = async (
                     title: 'Launch failed: unstable connection.',
                     desc: 'Launch failed: unstable connection.',
                     code: '00011',
-                  });
+                  }, undefined, message.requestid);
                 }
               }
               if (resMethodName === 'getAttestationResult') {
@@ -3182,7 +3204,7 @@ export const pageDecodeMsgListener = async (
                     title: 'Launch failed: unstable connection.',
                     desc: 'Launch failed: unstable connection.',
                     code: '00011',
-                  });
+                  }, undefined, message.requestid);
                 }
               }
             }
@@ -4002,8 +4024,18 @@ export const pageDecodeMsgListener = async (
         }
       });
 
+      registerAlgorithmRequester(processAlgorithmReq);
       chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
         if (tabId === dataSourcePageTabId) {
+          if (await detachFromClosedTab()) {
+            dataSourcePageTabId = null;
+            chrome.webRequest.onBeforeSendHeaders.removeListener(
+              onBeforeSendHeadersFn
+            );
+            chrome.webRequest.onBeforeRequest.removeListener(onBeforeRequestFn);
+            chrome.webRequest.onCompleted.removeListener(onCompletedFn);
+            return;
+          }
           const removedRequestid = activeTemplate?.requestid;
           if (removedRequestid) {
             await transitionPageDecodeSessionState({
@@ -4021,7 +4053,7 @@ export const pageDecodeMsgListener = async (
             name: 'stop',
           });
           dataSourcePageTabId = null;
-          handlerForSdk(processAlgorithmReq, 'cancel');
+          handlerForSdk(processAlgorithmReq, 'cancel', removedRequestid);
           chrome.webRequest.onBeforeSendHeaders.removeListener(
             onBeforeSendHeadersFn
           );
@@ -4265,6 +4297,6 @@ const chandleClose = async (params, processAlgorithmReq) => {
   }
 
   resetVarsFn();
-  handlerForSdk(processAlgorithmReq, 'cancel');
+  handlerForSdk(processAlgorithmReq, 'cancel', closeRequestid);
   await clearAttestationReportContext(closeRequestid);
 };
