@@ -1,3 +1,7 @@
+import {
+  hasDetachedAttestation,
+  recordDetachedOutcome,
+} from './detachedAttestation.js';
 import jp from 'jsonpath';
 import dayjs from 'dayjs';
 const { select } = require('xpath');
@@ -77,18 +81,27 @@ export const extraRequestHtmlFn = async (params) => {
   });
 };
 
-export const errorFn = async (errorData, dataSourcePageTabId) => {
+export const errorFn = async (
+  errorData,
+  dataSourcePageTabId,
+  sourceRequestid
+) => {
   let resParams = {
     result: false,
     errorData,
   };
   const { padoZKAttestationJSSDKDappTabId: dappTabId } =
     await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-  chrome.tabs.sendMessage(dappTabId, {
+  const message = {
     type: 'padoZKAttestationJSSDK',
     name: 'getAttestationRes',
     params: resParams,
-  });
+  };
+  const detached = await hasDetachedAttestation();
+  await recordDetachedOutcome(message, sourceRequestid);
+  if (!detached) {
+    chrome.tabs.sendMessage(dappTabId, message);
+  }
   await chrome.storage.local.remove([
     'padoZKAttestationJSSDKBeginAttest',
     'padoZKAttestationJSSDKWalletAddress',
