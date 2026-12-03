@@ -20,6 +20,9 @@ const SDK_ATTESTATION_SESSION_KEY = 'padoZKAttestationJSSDKSession';
 
 let currentStreamContext;
 let currentAttestationRequestid;
+const OFFSCREEN_INSTANCE = `o${Date.now().toString(36)}${Math.random()
+  .toString(36)
+  .slice(2, 6)}`;
 
 function processStream(payload) {
   const streamResult = {
@@ -34,6 +37,7 @@ function processStream(payload) {
     resMethodName: 'getAttestationResult',
     res: JSON.stringify(streamResult),
     requestid: currentStreamContext?.paramsObj?.requestid,
+    instance: OFFSCREEN_INSTANCE,
   });
 }
 
@@ -192,6 +196,7 @@ chrome.runtime.onMessage.addListener((message) => {
       resMethodName: 'getAttestation',
       res,
       requestid: message.params.requestid,
+      instance: OFFSCREEN_INSTANCE,
     });
   } else if (message.method === 'getAttestationResult') {
     const res = algorithmClient.getAttestationResult(message.params || {});
@@ -201,6 +206,7 @@ chrome.runtime.onMessage.addListener((message) => {
       res,
       requestid:
         message.params?.requestid ?? currentAttestationRequestid,
+      instance: OFFSCREEN_INSTANCE,
     });
   } else if (message.method === 'startOffline') {
     const res = algorithmClient.startOffline(message.params);

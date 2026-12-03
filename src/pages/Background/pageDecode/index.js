@@ -3149,6 +3149,8 @@ export const pageDecodeMsgListener = async (
               resMethodName,
               hasResponse: Boolean(message.res),
               response: message.res || null,
+              requestid: message.requestid || null,
+              instance: message.instance || null,
             },
           });
           if (message.res) {
