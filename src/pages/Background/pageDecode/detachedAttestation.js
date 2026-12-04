@@ -18,6 +18,7 @@ const TRANSIENT_ERROR_MARKERS = [
 ];
 const PRESET_PARAMS_KEY = 'padoZKAttestationJSSDKAttestationPresetParams';
 const CURRENT_REQUEST_KEY = 'kaitoCurrentAttestationRequestid';
+export const CANCELED_REQUEST_KEY = 'kaitoCanceledAttestationRequestid';
 
 const queue = createSerialQueue();
 let algorithmRequester = null;
@@ -200,6 +201,15 @@ export const markCurrentAttestationRequest = (requestid) =>
   queue.run(() =>
     chrome.storage.local.set({ [CURRENT_REQUEST_KEY]: requestid })
   );
+
+export const isAttestationStartAbandoned = async (requestid) => {
+  if (!requestid) {
+    return false;
+  }
+  const { [CANCELED_REQUEST_KEY]: canceled, [CURRENT_REQUEST_KEY]: current } =
+    await chrome.storage.local.get([CANCELED_REQUEST_KEY, CURRENT_REQUEST_KEY]);
+  return canceled === requestid || (Boolean(current) && current !== requestid);
+};
 
 export const shouldIgnoreAlgorithmReply = async (requestid) => {
   if (!requestid) {

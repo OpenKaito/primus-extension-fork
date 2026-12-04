@@ -31,6 +31,8 @@ const {
   recordDetachedOutcome,
   registerAlgorithmRequester,
   resumeDetachedAttestation,
+  isAttestationStartAbandoned,
+  CANCELED_REQUEST_KEY,
 } = mod;
 const { PAGE_DECODE_PHASE, PAGE_DECODE_SESSION_KEY } = await import('./attestationState.js');
 
@@ -200,5 +202,18 @@ describe('detached attestation', () => {
     attesting('r1', 'k1');
     const fresh = await import('./detachedAttestation.js?no-requester');
     assert.equal(await fresh.detachFromClosedTab(), false);
+  });
+
+  it('abandons a start that was canceled or that a newer start superseded', async () => {
+    store.set('kaitoCurrentAttestationRequestid', 'a');
+    assert.equal(await isAttestationStartAbandoned('a'), false);
+    store.set(CANCELED_REQUEST_KEY, 'b');
+    assert.equal(await isAttestationStartAbandoned('a'), false);
+    store.set('kaitoCurrentAttestationRequestid', 'b');
+    assert.equal(await isAttestationStartAbandoned('a'), true);
+    store.set(CANCELED_REQUEST_KEY, 'a');
+    store.set('kaitoCurrentAttestationRequestid', 'a');
+    assert.equal(await isAttestationStartAbandoned('a'), true);
+    assert.equal(await isAttestationStartAbandoned(undefined), false);
   });
 });
