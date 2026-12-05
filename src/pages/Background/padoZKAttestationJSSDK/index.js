@@ -11,6 +11,7 @@ import {
   hasDetachedAttestation,
   hasLiveDetachedAttestation,
   recordDetachedOutcome,
+  isAttestationStartAbandoned,
   markCurrentAttestationRequest,
   registerAlgorithmRequester,
   registerAttestationRequest,
@@ -99,8 +100,11 @@ const getAttestation = async (attetstationRequestId) => {
   return curCredential;
 };
 
-const notifyStartResult = async (dappTabId, requestid, message) => {
+const notifyStartResult = async (dappTabId, requestid, message, options) => {
   await recordDetachedOutcome(message, requestid);
+  if (options?.skipIfAbandoned && (await isAttestationStartAbandoned(requestid))) {
+    return;
+  }
   chrome.tabs.sendMessage(dappTabId, message);
 };
 
@@ -645,11 +649,17 @@ export const padoZKAttestationJSSDKMsgListener = async (
           };
           const { padoZKAttestationJSSDKDappTabId: dappTabId } =
             await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-          notifyStartResult(dappTabId, requestid, {
-            type: 'padoZKAttestationJSSDK',
-            name: 'getAttestationRes',
-            params: resParams,
-          });
+          if (await isAttestationStartAbandoned(requestid)) return;
+          notifyStartResult(
+            dappTabId,
+            requestid,
+            {
+              type: 'padoZKAttestationJSSDK',
+              name: 'getAttestationRes',
+              params: resParams,
+            },
+            { skipIfAbandoned: true }
+          );
         }
       } catch (e) {
         await appendKaitoPadoTrace('background_sdk_template_error', {
@@ -666,11 +676,17 @@ export const padoZKAttestationJSSDKMsgListener = async (
         };
         const { padoZKAttestationJSSDKDappTabId: dappTabId } =
           await chrome.storage.local.get(['padoZKAttestationJSSDKDappTabId']);
-        notifyStartResult(dappTabId, requestid, {
-          type: 'padoZKAttestationJSSDK',
-          name: 'getAttestationRes',
-          params: resParams,
-        });
+        if (await isAttestationStartAbandoned(requestid)) return;
+        notifyStartResult(
+          dappTabId,
+          requestid,
+          {
+            type: 'padoZKAttestationJSSDK',
+            name: 'getAttestationRes',
+            params: resParams,
+          },
+          { skipIfAbandoned: true }
+        );
       }
     } else {
       walletAddress = params.walletAddress;
@@ -835,14 +851,26 @@ export const padoZKAttestationJSSDKMsgListener = async (
       }
     }
 
+    if (await isAttestationStartAbandoned(requestid)) {
+      await appendKaitoPadoTrace('background_start_skipped_canceled', {});
+      return;
+    }
     await chrome.storage.local.set({
       padoZKAttestationJSSDKWalletAddress: walletAddress,
     });
     console.log('debuge-zktls-startAttestation2', walletAddress);
+    if (await isAttestationStartAbandoned(requestid)) {
+      await appendKaitoPadoTrace('background_start_skipped_canceled', {});
+      return;
+    }
     await chrome.storage.local.remove([
       'beginAttest',
       'getAttestationResultRes',
     ]);
+    if (await isAttestationStartAbandoned(requestid)) {
+      await appendKaitoPadoTrace('background_start_skipped_canceled', {});
+      return;
+    }
     await chrome.storage.local.set({
       padoZKAttestationJSSDKAttestationPresetParams: JSON.stringify(
         Object.assign({ chainName }, activeAttestationParams)
@@ -853,6 +881,10 @@ export const padoZKAttestationJSSDKMsgListener = async (
       ...activeAttestationParams,
       ...activeWebProofTemplate,
     };
+    if (await isAttestationStartAbandoned(requestid)) {
+      await appendKaitoPadoTrace('background_start_skipped_canceled', {});
+      return;
+    }
     try {
       await pageDecodeMsgListener(
         {

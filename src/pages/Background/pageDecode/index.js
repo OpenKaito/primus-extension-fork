@@ -226,7 +226,7 @@ const removeRequestsMap = async (url) => {
 };
 const storeRequestsMap = (url, urlInfo) => {
   const lastStoreRequestObj = requestsMap[url] || {};
-  console.log('requestsMap-store', url, lastStoreRequestObj, urlInfo);
+  console.log('requestsMap-store', url);
   const urlInfoHeaders = urlInfo?.headers;
   if (
     urlInfoHeaders &&
@@ -527,6 +527,7 @@ const resetVarsFn = () => {
   RequestsHasCompleted = false;
   formatAlgorithmParams = null;
   preAlgorithmStatus = '';
+  if (preAlgorithmTimer) clearInterval(preAlgorithmTimer);
   preAlgorithmTimer = null;
   preAlgorithmFlag = false;
   chatgptHasLogin = false;
@@ -2586,7 +2587,7 @@ export const pageDecodeMsgListener = async (
         ) {
           return;
         }
-        console.log('all web requests are captured', requestsMap);
+        console.log('all web requests are captured', Object.keys(requestsMap));
         sendMsgToDataSourcePage({
           type: 'pageDecode',
           name: 'webRequestIsReady',
@@ -2721,7 +2722,7 @@ export const pageDecodeMsgListener = async (
           })?.requestId;
           console.log(
             'formatAlgorithmParamsFn-after',
-            requestsMap,
+            Object.keys(requestsMap),
             targetRequestId
           );
         }
@@ -2989,12 +2990,6 @@ export const pageDecodeMsgListener = async (
           redactAlgorithmParamsForKaitoDebug(aligorithmParams),
         kaitoFormatRequestsMapDebug: redactRequestsMapForKaitoDebug(),
       });
-      console.log(
-        'formatAlgorithmParams',
-        formatAlgorithmParams,
-        form,
-        activeTemplate
-      );
       return aligorithmParams;
     };
 
@@ -3081,7 +3076,6 @@ export const pageDecodeMsgListener = async (
               kaitoPrimusDebugWriteError: error?.message || String(error),
             });
           }
-          console.log('pageDecode-algorithmParams', aligorithmParams);
 
           try {
             var eventInfo = {
@@ -3405,7 +3399,6 @@ export const pageDecodeMsgListener = async (
           if (templateRequestUrl) {
             capturedTargetFailureEvidence.delete(templateRequestUrl);
           }
-          console.log('monad-details', details);
           let newCapturedInfo = {
             headers: formatHeader,
             method,
@@ -3560,7 +3553,7 @@ export const pageDecodeMsgListener = async (
             'requestCompleted'
           );
           RequestsHasCompleted = true;
-          console.log('onCompletedFn', dataSource, details);
+          console.log('onCompletedFn', dataSource, details?.requestId);
           const interceptorRequests = requests.filter((r) => r.name !== 'first');
           const allTargetsFound = interceptorRequests.every((request) =>
             Object.values(requestsMap).some((requestInfo) => {
